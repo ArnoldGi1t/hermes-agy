@@ -1,0 +1,119 @@
+"""CLI tests for `bin/agy-at-home` with a fake bridge (no browser, no network).
+
+Run: python3 -m unittest tests.test_cli -v
+"""
+import os
+import subprocess
+import tempfile
+import textwrap
+import unittest
+from pathlib import Path
+
+CLI = Path(__file__).resolve().parent.parent / "bin" / "agy-at-home"
+
+FAKE_BRIDGE = textwrap.dedent("""\
+    #!/bin/bash
+    echo "[agy-at-home] args: $*" >&2
+    n=$(( $(cat "$AGY_AT_HOME_CACHE/n" 2>/dev/null || echo 0) + 1 ))
+    mkdir -p "$AGY_AT_HOME_CACHE"
+    echo $n > "$AGY_AT_HOME_CACHE/n"
+    echo "[agy-at-home 00:00:00] q$n: opening a new chat for $PWD" >&2
+    echo "[agy-at-home] chat: https://gemini.google.com/app/fakecli" >&2
+    q=$(cat)
+    echo "$q" > "$AGY_AT_HOME_CACHE/last-question"
+    q=$(echo "$q" | tail -n 1)
+    sleep 0.2
+    L="$AGY_AT_HOME_ACTIVITY"
+    echo "{\\"id\\":\\"t1\\",\\"tool\\":\\"read_file\\",\\"phase\\":\\"start\\",\\"args\\":{\\"path\\":\\"$PWD/app.py\\"}}" >> "$L"
+    echo "{\\"id\\":\\"t1\\",\\"tool\\":\\"read_file\\",\\"phase\\":\\"end\\",\\"ok\\":true,\\"preview\\":\\"ok\\"}" >> "$L"
+    echo "{\\"id\\":\\"t2\\",\\"tool\\":\\"run_command\\",\\"phase\\":\\"start\\",\\"args\\":{\\"command\\":\\"pytest\\",\\"cwd\\":\\"$PWD\\"}}" >> "$L"
+    echo "{\\"id\\":\\"t2\\",\\"tool\\":\\"run_command\\",\\"phase\\":\\"end\\",\\"ok\\":false,\\"preview\\":\\"err\\"}" >> "$L"
+    sleep 1.2
+    [ "$q" = "fail" ] && { echo "[agy-at-home] error: boom" >&2; exit 3; }
+    echo "final answer: $q"
+""")
+
+
+class CLITest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.proj = self.tmp / "proj"
+        self.proj.mkdir()
+        fake = self.tmp / "fake-bridge"
+        fake.write_text(FAKE_BRIDGE)
+        fake.chmod(0o755)
+        browser = self.tmp / "fake-browser"
+        browser.write_text("#!/bin/bash\nexit 0\n")
+        browser.chmod(0o755)
+        self.env = dict(
+            os.environ,
+            AGY_AT_HOME_BRIDGE=str(fake),
+            AGY_AT_HOME_ACTIVITY=str(self.tmp / "activity.jsonl"),
+            AGY_AT_HOME_CACHE=str(self.tmp / "cache"),
+            AGY_AT_HOME_AGENT_BROWSER=str(browser),
+            AGY_AT_HOME_CDP_PORT="1",
+            AGY_AT_HOME_CONFIG=str(self.tmp / "no-config"),
+        )
+        self.env.pop("AGY_AT_HOME_WINDOW", None)
+
+    def run_cli(self, *args, **kwargs):
+        return subprocess.run(
+            [str(CLI), *args],
+            capture_output=True,
+            text=True,
+            env=self.env,
+            timeout=60,
+            **kwargs,
+        )
+
+    def test_ask_stdout_answer_only_and_stderr_tools(self):
+        r = self.run_cli("ask", "-C", str(self.proj), "hello world")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.strip(), "final answer: hello world")
+        self.assertIn("--task", r.stderr)
+        self.assertIn(f"read  {self.proj}/app.py", r.stderr)
+        self.assertIn("$ pytest", r.stderr)
+
+    def test_ask_quiet_hides_progress_and_tools(self):
+        r = self.run_cli("ask", "-C", str(self.proj), "-q", "quiet test")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.strip(), "final answer: quiet test")
+        self.assertEqual(r.stderr, "")
+
+    def test_ask_continue_sends_followup_note(self):
+        r1 = self.run_cli("ask", "-C", str(self.proj), "first question")
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        r2 = self.run_cli("ask", "-C", str(self.proj), "-c", "second question")
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        self.assertEqual(r2.stdout.strip(), "final answer: second question")
+        sent = (self.tmp / "cache" / "last-question").read_text()
+        self.assertIn("/.agy-at-home/answers/q1.md", sent)
+        self.assertNotIn("q2.md", sent)
+
+    def test_ask_chat_mode_drops_task_flag(self):
+        r = self.run_cli("ask", "-C", str(self.proj), "--chat", "chat only")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("--task", r.stderr)
+
+    def test_ask_failing_bridge_returns_exit_code(self):
+        r = self.run_cli("ask", "-C", str(self.proj), "fail")
+        self.assertEqual(r.returncode, 3)
+        self.assertEqual(r.stdout, "")
+        self.assertIn("exit 3", r.stderr)
+
+    def test_config_t3_output(self):
+        r = self.run_cli("config", "t3")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('"agy-at-home"', r.stdout)
+        self.assertIn('"displayName": "AGY at Home"', r.stdout)
+        self.assertIn(f'"commandPath": "{CLI}"', r.stdout)
+        self.assertIn('"acp"', r.stdout)
+
+    def test_version(self):
+        r = self.run_cli("--version")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.strip(), "agy-at-home 0.3.0")
+
+
+if __name__ == "__main__":
+    unittest.main()
