@@ -58,26 +58,12 @@ def _self_path() -> str:
 
 def _browser_binary() -> str | None:
     from agy_at_home import bridge
-    fn = getattr(bridge, "browser_binary", None)
-    if callable(fn):
-        return fn()
-    if os.environ.get("AGY_AT_HOME_BROWSER"):
-        return shutil.which(os.environ["AGY_AT_HOME_BROWSER"]) or os.environ["AGY_AT_HOME_BROWSER"]
-    return next(
-        (p for n in ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser")
-         if (p := shutil.which(n))),
-        None,
-    )
+    return bridge.browser_binary()
 
 
 def _browser_profile() -> Path:
     from agy_at_home import bridge
-    if hasattr(bridge, "STATE_FOLDER") and hasattr(bridge, "PROFILE"):
-        return Path(bridge.PROFILE)
-    return Path(
-        os.environ.get("AGY_AT_HOME_BROWSER_PROFILE")
-        or Path.home() / ".config/agy-at-home/browser-profile"
-    ).expanduser()
+    return Path(bridge.PROFILE)
 
 
 class _LiveSink(runner.Sink):

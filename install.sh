@@ -72,14 +72,11 @@ $SUDO install -d $OWN -m 755 "$LIB/agy_at_home" "$BIN"
 $SUDO rm -f "$LIB/agy_at_home"/*.py
 
 for f in agy_at_home/*.py; do
-  [ -f "$f" ] || continue
   $SUDO install $OWN -m 644 "$f" "$LIB/agy_at_home/$(basename "$f")"
 done
 
 for f in bin/agy-at-home bin/agy-at-home-inbox; do
-  if [ -f "$f" ]; then
-    $SUDO install $OWN -m 755 "$f" "$BIN/$(basename "$f")"
-  fi
+  $SUDO install $OWN -m 755 "$f" "$BIN/$(basename "$f")"
 done
 
 echo "installed package in $LIB/agy_at_home"

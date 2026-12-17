@@ -1,7 +1,6 @@
 """Turn runner shared by the ACP agent and the terminal CLI."""
 
 import asyncio
-import hashlib
 import json
 import os
 import re
@@ -26,17 +25,15 @@ SCOPE_NOTE = (
 ABS_PATH = re.compile(r"(?<![\w.~-])(/[\w.@+-]+(?:/[\w.@+-]+)*)")
 
 
+# bridge.py reads its settings when imported, so import it only after config.py has loaded the config file.
 def _state_folder() -> str:
     from agy_at_home import bridge
-    return getattr(bridge, "STATE_FOLDER", ".agy-at-home")
+    return bridge.STATE_FOLDER
 
 
 def _browser_session(project: Path) -> str:
     from agy_at_home import bridge
-    fn = getattr(bridge, "browser_session", None)
-    if callable(fn):
-        return fn(project)
-    return "agyh-" + hashlib.sha1(str(project.resolve()).encode()).hexdigest()[:8]
+    return bridge.browser_session(project)
 
 
 def valid_sid(sid) -> bool:

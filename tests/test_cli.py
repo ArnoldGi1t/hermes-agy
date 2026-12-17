@@ -57,6 +57,8 @@ class CLITest(unittest.TestCase):
         self.env.pop("AGY_AT_HOME_WINDOW", None)
 
     def run_cli(self, *args, **kwargs):
+        if "input" not in kwargs:
+            kwargs["stdin"] = subprocess.DEVNULL   # like an agent harness; a test runner's pipe must not be read
         return subprocess.run(
             [str(CLI), *args],
             capture_output=True,
@@ -73,6 +75,18 @@ class CLITest(unittest.TestCase):
         self.assertIn("--task", r.stderr)
         self.assertIn(f"read  {self.proj}/app.py", r.stderr)
         self.assertIn("$ pytest", r.stderr)
+
+    def test_ask_adds_piped_input_to_the_question(self):
+        r = self.run_cli("ask", "-C", str(self.proj), "review this", input="diff --git a/x b/x\n+new line\n")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        sent = (self.tmp / "cache" / "last-question").read_text()
+        self.assertIn("review this", sent)
+        self.assertIn("<stdin>\ndiff --git a/x b/x\n+new line\n</stdin>", sent)
+
+    def test_ask_reads_the_question_from_stdin(self):
+        r = self.run_cli("ask", "-C", str(self.proj), input="question from a pipe\n")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("question from a pipe", (self.tmp / "cache" / "last-question").read_text())
 
     def test_ask_quiet_hides_progress_and_tools(self):
         r = self.run_cli("ask", "-C", str(self.proj), "-q", "quiet test")

@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import signal
+import stat
 import subprocess
 import sys
 import uuid
@@ -103,10 +104,19 @@ def _cmd_ask(argv: list[str]) -> int:
     except SystemExit as e:
         return int(e.code) if isinstance(e.code, int) else 2
 
+    # Piped input (`git diff | agy-at-home ask "review this"`) is added to the question. Stdin is
+    # read only from a pipe or file, so a caller whose stdin is /dev/null or a terminal never blocks.
+    piped = None
+    if not sys.stdin.isatty():
+        mode = os.fstat(0).st_mode
+        if stat.S_ISFIFO(mode) or stat.S_ISREG(mode) or not args.question:
+            piped = sys.stdin.read()
     if args.question:
         text = " ".join(args.question)
-    elif not sys.stdin.isatty():
-        text = sys.stdin.read()
+        if piped and piped.strip():
+            text += "\n\n<stdin>\n" + piped.rstrip("\n") + "\n</stdin>"
+    elif piped is not None:
+        text = piped
     else:
         p.print_usage(sys.stderr)
         print("agy-at-home ask: provide a question as arguments or on stdin", file=sys.stderr)

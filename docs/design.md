@@ -32,7 +32,7 @@ Never use "neon", "hydrogen", "gemini" or "fatypc" in identifiers, file or folde
 settings, units or session ids. Exceptions are only the places where the code has to match Google's
 site: `https://gemini.google.com/...` URLs, the server's allowed origin, and the UI labels the
 bridge reads or clicks ("Deeper analysis", "Everyday help", "Auto", "Enter a prompt for Gemini",
-"Open mode picker", "Google Account", "Allow once", "Task").
+"Open mode picker", "Google Account", "Allow once", "Let Gemini use", "Task").
 
 | Old | New |
 |---|---|
@@ -167,7 +167,8 @@ agy-at-home bridge [bridge flags]   # the bridge command line above
 agy-at-home --version | --help
 ```
 
-`ask`: answer on stdout only; progress and one line per tool call on stderr (`  read  path`,
+`ask`: the question comes from the arguments, from stdin, or both: piped input (a FIFO or a file, never
+a terminal or `/dev/null`) is added to the question inside `<stdin>` tags. Answer on stdout only; progress and one line per tool call on stderr (`  read  path`,
 `  $ command`, `  edit  path`, then ` ok` / ` failed`); `-q` hides them; `-c` continues the last `ask`
 session for that folder (stored in `<cache>/cli-last/<sha1(dir)[:16]>`); `--chat` turns off Task mode
 (on by default, as in the ACP agent). Exit codes are the bridge's, plus 130 after Ctrl-C (the run is
