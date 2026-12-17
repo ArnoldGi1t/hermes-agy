@@ -124,6 +124,9 @@ USAGE_LIMIT = re.compile(
     r"|upgrade to\b",
     re.I,
 )
+# In the chat reply itself only unmistakable wording counts: a normal answer may say "upgrade to Python 3.12".
+REPLY_LIMIT = re.compile(
+    r"reached (?:your|the) (?:[\w\s-]{0,30})?limit|usage limit|try again (?:later|tomorrow)", re.I)
 STARTUP_GRACE = 600        # a new session may take this long before its first heartbeat
 HEARTBEAT_STALE = 300      # an existing session counts as dead after this much silence
 
@@ -569,8 +572,10 @@ def _select_mode(br: Browser, want: str, alias: str | None = None) -> tuple[bool
     return _mode_matches(picked, want, alias), picked or current, False
 
 
-def extract_limit_message(*texts: str) -> str | None:
-    """Return Gemini's own limit sentence(s) from banners/toasts or the last reply, or None."""
+def extract_limit_message(*texts: str, reply: str = "") -> str | None:
+    """Return Gemini's own limit sentence(s) from banners/toasts (`texts`) or a short `reply`, or None."""
+    if reply and len(reply) < 400 and REPLY_LIMIT.search(reply):
+        texts = (*texts, reply)
     for raw in texts:
         if not raw:
             continue
@@ -639,7 +644,8 @@ def _find_connector_item(br: Browser, connector: str, tries: int = 4, delay: flo
 
 
 def start_chat(br: Browser, project: Path, qid: str, question: str, window: int, model: str | None,
-               task: bool = False, account: str = ACCOUNT, connector: str = CONNECTOR) -> str:
+               task: bool = False, account: str = ACCOUNT, connector: str | None = None) -> str:
+    connector = connector or CONNECTOR
     ensure_browser()
     br.run("tab", "close", check=False)            # the previous session's tab, if any
     br.run("tab", "new", chat_url(account))
@@ -708,10 +714,12 @@ def start_chat(br: Browser, project: Path, qid: str, question: str, window: int,
     return br.run("get", "url")
 
 
-def probe_account(account: str = ACCOUNT, connector: str = CONNECTOR) -> dict:
+def probe_account(account: str | None = None, connector: str | None = None) -> dict:
     """Open Gemini for `account` in a new tab, inspect it, close the tab. Never sends a message.
     Returns {"account": <email shown>, "modes": {"auto": True, "fast": bool, "deep": bool, "code": bool},
              "task_mode": bool, "connector": bool, "url_prefix": "https://gemini.google.com/u/<n>"}"""
+    account = ACCOUNT if account is None else account
+    connector = connector or CONNECTOR
     ensure_browser()
     br = Browser(session="agyh-probe")
     br.run("tab", "new", chat_url(account))
@@ -906,7 +914,7 @@ def _main(argv: list[str] | None = None) -> int:
                 # The turn has ended without writing the answer file.
                 reply = br.last_reply().strip()
                 banners = br.page_banners()
-                limit_msg = extract_limit_message(*banners, reply)
+                limit_msg = extract_limit_message(*banners, reply=reply)
                 if limit_msg:
                     raise UsageLimitError(f'Gemini usage limit reached: "{limit_msg}"')
                 no_tools = bool(NO_TOOLS.search(reply[:600]))

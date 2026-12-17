@@ -127,6 +127,10 @@ trap 'rm -f "$ENV_TMP" "$UNIT_TMP" "$TUNNEL_TMP"' EXIT
     echo "#AGY_AT_HOME_WRITABLE=~/.cargo/bin"
     # Commands run by the model use this PATH (systemd's default one is minimal).
     echo "PATH=$SERVER_PATH"
+    # Keep settings you added yourself (AGY_AT_HOME_HIDDEN, ALLOW_NETWORK, ...) when re-run.
+    if [ -f "$CONF/server.env" ]; then
+      grep -Ev '^[[:space:]]*(#|$)|^(PUBLIC_URL|PORT|STATE_DIR|ACCESS|WORKSPACE|PATH)=' "$CONF/server.env" || true
+    fi
   } > "$ENV_TMP"
 )
 chmod 600 "$ENV_TMP"
@@ -158,7 +162,7 @@ After=network-online.target
 
 [Service]
 WorkingDirectory=$DIR
-ExecStart=$(command -v cloudflared) --no-autoupdate tunnel --config $(realpath "$TUNNEL") run
+ExecStart=$(command -v cloudflared) --no-autoupdate tunnel --config "$(realpath "$TUNNEL")" run
 Restart=always
 RestartSec=5
 

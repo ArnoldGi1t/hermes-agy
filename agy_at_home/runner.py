@@ -52,7 +52,7 @@ class Session:
         self,
         id: str,
         cwd: str,
-        model: str = "deep",
+        model: str = "",
         started: bool = False,
         chat: str | None = None,
         qids: list[str] | None = None,
@@ -66,7 +66,7 @@ class Session:
             raise ValueError(f"invalid session id: {id!r}")
         self.id = id
         self.cwd = cwd or os.getcwd()
-        self.model = model
+        self.model = model or config.DEFAULT_MODEL
         self.started = started
         self.chat = chat
         self.qids: list[str] = list(qids or [])
@@ -94,12 +94,12 @@ class Session:
         try:
             data = json.loads((config.SESS_DIR / f"{sid}.json").read_text())
         except (OSError, ValueError):
-            data = {"cwd": cwd, "model": "deep", "started": True}  # loaded => it ran before
+            data = {"cwd": cwd, "model": config.DEFAULT_MODEL, "started": True}  # loaded => it ran before
         resolved_cwd = cwd or data.get("cwd") or os.getcwd()
         return cls(
             id=sid,
             cwd=resolved_cwd,
-            model=data.get("model") or "deep",
+            model=data.get("model") or config.DEFAULT_MODEL,
             started=bool(data.get("started", False)),
             chat=data.get("chat"),
             qids=data.get("qids") or [],

@@ -293,7 +293,12 @@ def live_test(r: Report, bridge_ok: bool) -> None:
     if not bridge_ok:
         r.line("fail", "skipped: bridge is not runnable")
         return
-    with tempfile.TemporaryDirectory(prefix="agy-at-home-check-") as d:
+    # A sandboxed server only shows the model its WORKSPACE folder, so the test project goes there.
+    env = config.server_install().get("env", {})
+    workspace = env.get("WORKSPACE") if env.get("ACCESS") != "full" else None
+    parent = workspace if workspace and os.path.isdir(os.path.expanduser(workspace)) else None
+    with tempfile.TemporaryDirectory(prefix="agy-at-home-check-",
+                                     dir=os.path.expanduser(parent) if parent else None) as d:
         session = runner.Session(
             id="agyh-livecheck",
             cwd=d,

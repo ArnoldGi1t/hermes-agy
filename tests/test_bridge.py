@@ -364,6 +364,14 @@ def _free_closed_port() -> int:
 
 
 class BridgePlansAndErrorsTest(unittest.TestCase):
+    def setUp(self) -> None:
+        # The bridge reads these at import; another test module may have loaded this machine's config first.
+        for name, value in (("ACCOUNT", ""), ("CONNECTOR", "AGY at Home"), ("CONNECTOR_TYPED", "@AGY"),
+                            ("_PICKED_LABEL", None)):
+            patcher = mock.patch.object(bridge, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
     def test_upgrade_modal_detected_dismissed_and_raises_plan_error(self) -> None:
         fb = FakeBrowser(allowed_modes={"Auto"}, upgrade_on_locked=True, has_task=False)
         with tempfile.TemporaryDirectory() as tmp, \
@@ -451,6 +459,14 @@ class BridgePlansAndErrorsTest(unittest.TestCase):
         for sample in negatives:
             self.assertIsNone(bridge.extract_limit_message(sample), f"should not match: {sample!r}")
 
+    def test_normal_reply_mentioning_upgrades_is_not_a_limit(self) -> None:
+        answer = ("I switched to pytest and suggest you upgrade to Python 3.12. The rate limit for this "
+                  "endpoint is 10/s; try again in CI after the change. ") * 3
+        self.assertIsNone(bridge.extract_limit_message(reply=answer))
+        self.assertIsNone(bridge.extract_limit_message(reply="I switched to pytest. Upgrade to 3.12."))
+        self.assertIsNotNone(bridge.extract_limit_message(
+            reply="You've reached your limit for Deeper analysis. Try again tomorrow."))
+
     def test_usage_limit_in_turn_exits_7_never_saved_as_answer(self) -> None:
         fb = FakeBrowser(
             allowed_modes={"Auto"},
@@ -493,6 +509,7 @@ class BridgePlansAndErrorsTest(unittest.TestCase):
             def fake_start_chat(*args, **kwargs):
                 ans_path.parent.mkdir(parents=True, exist_ok=True)
                 ans_path.write_text("Here is the answer.\n")
+                bridge._PICKED_LABEL = "Deeper analysis"   # what start_chat saw when it picked the mode
                 fb.mode = "Everyday help"  # Gemini silently switched modes
                 return fb.chat_url
 

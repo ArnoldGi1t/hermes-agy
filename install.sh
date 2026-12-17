@@ -93,7 +93,9 @@ cleanup() {
     rm -f "$CONF_TMP" 2>/dev/null || true
   fi
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 $SUDO install -d $OWN -m 755 "$LIB" "$BIN"
 $SUDO rm -rf "$STAGE_PKG"

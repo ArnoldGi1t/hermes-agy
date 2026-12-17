@@ -146,6 +146,7 @@ class SetupContext:
     poll_interval: float = POLL_INTERVAL_SECONDS
     health_timeout: float = HEALTH_TIMEOUT_SECONDS
     input_fn: Callable[[str], str] = input
+    ran_steps: set = dataclasses.field(default_factory=set)   # steps (re)done in this run
 
     @property
     def answers(self) -> dict[str, Any]:
@@ -513,6 +514,9 @@ def _setup_cloudflare_named(ctx: SetupContext, port: int) -> tuple[str, str]:
         fail_line("Tunnel ID is required.")
 
     creds_path = cf_dir / f"{tid}.json"
+    if not creds_path.is_file():
+        warn_line(f"{creds_path} doesn't exist yet: run `cloudflared tunnel create agy-at-home` first, "
+                  "or check the tunnel ID.")
     cfg_path = cf_dir / "agy-at-home.yml"
     yml = (
         f"tunnel: {tid}\n"
@@ -695,7 +699,17 @@ def _wait_health(url: str, proxy: bool, timeout_s: float, poll_s: float) -> tupl
         time.sleep(min(poll_s, max(0.05, deadline - time.monotonic())))
 
 
+def _unit_active(unit: str = "agy-at-home-server") -> bool:
+    try:
+        r = subprocess.run(["systemctl", "--user", "is-active", unit], capture_output=True, text=True, timeout=5)
+        return r.stdout.strip() == "active"
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 def check_server(ctx: SetupContext) -> tuple[bool, str]:
+    if not _unit_active():
+        return False, "agy-at-home-server.service is not running"
     port = _current_port(ctx)
     url = ctx.answers.get("public_url", "").rstrip("/")
     local_code, _ = doctor._get(f"http://127.0.0.1:{port}/health", timeout=3)
@@ -736,6 +750,9 @@ def run_server(ctx: SetupContext) -> None:
     while True:
         print(f"Running: {' '.join(cmd)}")
         env = dict(os.environ, PORT=str(port))
+        local_bin = str(Path.home() / ".local" / "bin")   # where uv's installer puts it, maybe not on PATH yet
+        if local_bin not in env.get("PATH", "").split(":"):
+            env["PATH"] = local_bin + ":" + env.get("PATH", "")
         r = subprocess.run(cmd, env=env)
         if r.returncode != 0:
             fail_line(f"server/install.sh exited {r.returncode}")
@@ -743,6 +760,16 @@ def run_server(ctx: SetupContext) -> None:
             if not ctx.confirm("Retry server install?", default=True, safe_for_yes=False):
                 raise RuntimeError("server install failed")
             continue
+
+        time.sleep(min(2.0, ctx.poll_interval * 2))
+        if not _unit_active():
+            fail_line("agy-at-home-server.service isn't running.",
+                      f"If another server (an older install) already uses port {port}, stop it first, "
+                      "or set a different PORT in ~/.config/agy-at-home/server.env.")
+            _show_server_journal(20)
+            if ctx.confirm("Retry server install?", default=True, safe_for_yes=False):
+                continue
+            raise RuntimeError("agy-at-home-server.service is not running")
 
         local_url = f"http://127.0.0.1:{port}/health"
         ok_local, code, body = _wait_health(local_url, proxy=False, timeout_s=min(15.0, ctx.health_timeout), poll_s=min(1.0, ctx.poll_interval))
@@ -829,7 +856,8 @@ def run_sign_in(ctx: SetupContext) -> None:
             ctx.wait_enter("Fix the browser issue and press Enter to retry... ")
             continue
 
-        print("\nSign in to Google in the opened browser window (https://gemini.google.com).")
+        _open_url_in_bridge_browser("https://gemini.google.com")
+        print("\nSign in to Google in the bridge browser window (it shows https://gemini.google.com).")
         print("Use a personal Google account (18+, US, Gemini Apps History on, English).")
         if _is_headless():
             _print_vnc_hint()
@@ -876,7 +904,8 @@ def run_plan(ctx: SetupContext) -> None:
     from agy_at_home import bridge
 
     probe = ctx.answers.get("probe")
-    if not isinstance(probe, dict) or "modes" not in probe:
+    fresh = "sign_in" in getattr(ctx, "ran_steps", set())   # sign-in probed the account moments ago
+    if not fresh or not isinstance(probe, dict) or "modes" not in probe:
         account = ctx.answers.get("account") or os.environ.get("AGY_AT_HOME_ACCOUNT", "")
         connector = ctx.answers.get("connector") or os.environ.get("AGY_AT_HOME_CONNECTOR") or DEFAULT_CONNECTOR
         probe = bridge.probe_account(account, connector)
@@ -954,9 +983,10 @@ def format_connector_box(account: str, url_prefix: str, mcp_url: str, passphrase
 
 
 def _open_url_in_bridge_browser(url: str) -> bool:
-    cmd = [*config.AGENT_BROWSER, "--cdp", str(config.CDP_PORT), "open", url]
+    from agy_at_home import bridge
+    cmd = [*config.AGENT_BROWSER, "--session", "agyh-setup", "--cdp", str(config.CDP_PORT), "open", url]
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=30, env=bridge._env())
         return r.returncode == 0
     except (OSError, subprocess.SubprocessError):
         return False
@@ -1036,6 +1066,7 @@ def run_connector(ctx: SetupContext) -> None:
         if cur_clients - initial_clients:
             print()
             ok_line("Gemini connected to your server")
+            ctx.wait_enter(f'Finish in Gemini (name it "{connector_name}", set tools to "Always allow"), then press Enter... ')
             break
         elapsed = int(time.monotonic() - start)
         if sys.stdout.isatty():
@@ -1186,16 +1217,20 @@ def run_setup(
         print(f'AGY at Home {VERSION} guided setup. Press Ctrl+C any time; run "agy-at-home setup" again to continue.')
 
     total = len(STEPS)
+    ran = ctx.ran_steps
     for idx, step in enumerate(STEPS, 1):
         try:
-            if step.name in state["done"]:
+            # Once a step is (re)done, later steps may depend on what changed: redo them too.
+            if step.name in state["done"] and not ran:
                 passed, detail = step.check(ctx)
                 if passed:
                     ok_line(f"Step {idx} of {total}: {step.title} — {detail}")
                     continue
                 warn_line(f"Step {idx} of {total}: {step.title} needs attention ({detail}) — re-running.")
-                state["done"] = [n for n in state["done"] if n != step.name]
-                ctx.save()
+            later = {s.name for s in STEPS[idx - 1:]}
+            state["done"] = [n for n in state["done"] if n not in later]
+            ctx.save()
+            ran.add(step.name)
 
             print(f"\n{_bold(f'Step {idx} of {total}: {step.title}')}")
             step.run(ctx)

@@ -153,6 +153,22 @@ class SetupTest(unittest.TestCase):
             self.assertTrue(final_state["completed"])
             self.assertEqual(final_state["done"], ["requirements", "access", "public_url", "server"])
 
+    def test_a_redone_step_redoes_the_steps_after_it(self):
+        calls: list[str] = []
+        broken = {"access"}   # e.g. the sandbox folder was deleted since the last run
+
+        def make_step(name: str):
+            return setup.Step(name, name.title(), lambda ctx: (name not in broken, "x"),
+                              lambda ctx: calls.append(name))
+
+        steps = [make_step(n) for n in ("requirements", "access", "public_url", "server")]
+        setup.save_state({"version": 1, "done": ["requirements", "access", "public_url", "server"],
+                          "answers": {}, "completed": True}, self.state_path)
+        with mock.patch.object(setup, "STEPS", steps), redirect_stdout(io.StringIO()):
+            rc = setup.run_setup(state_path=self.state_path, config_path=self.config_path, is_tty=True)
+        self.assertEqual(rc, 0)
+        self.assertEqual(calls, ["access", "public_url", "server"])
+
     def test_restart_and_from_flags(self):
         calls: list[str] = []
 
@@ -231,7 +247,8 @@ class SetupTest(unittest.TestCase):
             },
             "completed": False,
         }
-        ctx = setup.SetupContext(state=state, state_path=self.state_path, config_path=self.config_path)
+        ctx = setup.SetupContext(state=state, state_path=self.state_path, config_path=self.config_path,
+                                 ran_steps={"sign_in"})   # the probe above was just taken
         buf = io.StringIO()
         with redirect_stdout(buf):
             setup.run_plan(ctx)
@@ -256,7 +273,8 @@ class SetupTest(unittest.TestCase):
             },
             "completed": False,
         }
-        ctx = setup.SetupContext(state=state, state_path=self.state_path, config_path=self.config_path)
+        ctx = setup.SetupContext(state=state, state_path=self.state_path, config_path=self.config_path,
+                                 ran_steps={"sign_in"})   # the probe above was just taken
         with redirect_stdout(io.StringIO()):
             setup.run_plan(ctx)
         self.assertEqual(ctx.answers["model"], "deep")

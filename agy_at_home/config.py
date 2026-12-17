@@ -120,6 +120,9 @@ def set_config_value(key: str, value: str, path: Path | None = None, update_env:
     write_private(target, "\n".join(new_lines) + "\n")
     if update_env:
         os.environ[key] = value
+        if key == "AGY_AT_HOME_MODEL" and value in VALID_MODELS:
+            global DEFAULT_MODEL
+            DEFAULT_MODEL = value
     return target
 
 
