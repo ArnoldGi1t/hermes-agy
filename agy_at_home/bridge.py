@@ -63,8 +63,16 @@ from contextlib import contextmanager
 from pathlib import Path
 
 STATE_FOLDER = ".agy-at-home"
+def profile_dir() -> Path:
+    """Browser user-data directory, reading AGY_AT_HOME_BROWSER_PROFILE at call time."""
+    raw = os.environ.get("AGY_AT_HOME_BROWSER_PROFILE")
+    if raw:
+        return Path(raw).expanduser()
+    return Path.home() / ".config/agy-at-home/browser-profile"
+
+
 CDP_PORT = int(os.environ.get("AGY_AT_HOME_CDP_PORT", "9226"))
-PROFILE = Path(os.environ.get("AGY_AT_HOME_BROWSER_PROFILE", Path.home() / ".config/agy-at-home/browser-profile")).expanduser()
+PROFILE = profile_dir()
 BROWSER_ARGS = shlex.split(os.environ.get("AGY_AT_HOME_BROWSER_ARGS", ""))
 AGENT_BROWSER = shlex.split(os.environ.get("AGY_AT_HOME_AGENT_BROWSER", "agent-browser"))
 ACCOUNT = os.environ.get("AGY_AT_HOME_ACCOUNT", "")
@@ -378,10 +386,11 @@ def ensure_browser() -> None:
     if not binary:
         raise RuntimeError("no browser executable found (set AGY_AT_HOME_BROWSER to a Chrome/Chromium binary)")
     log("starting browser")
-    PROFILE.mkdir(parents=True, exist_ok=True)
+    prof = profile_dir()
+    prof.mkdir(parents=True, exist_ok=True)
     err = _browser_log()
     try:
-        subprocess.Popen([binary, f"--user-data-dir={PROFILE}", "--profile-directory=Default",
+        subprocess.Popen([binary, f"--user-data-dir={prof}", "--profile-directory=Default",
                           "--remote-debugging-address=127.0.0.1", f"--remote-debugging-port={CDP_PORT}",
                           *BROWSER_ARGS, "about:blank"], env=_env(), stdin=subprocess.DEVNULL,
                          stdout=subprocess.DEVNULL, stderr=err, start_new_session=True)
@@ -645,8 +654,27 @@ def check_account(br: Browser, account: str) -> str:
         return shown_email
     if account.lower() not in shown.lower():
         raise RuntimeError(f"Opened as {shown.strip() or 'an unknown account'!r}, not {account}. "
-                           f"Sign {account} in to the bridge browser (profile: {PROFILE}) or change --account.")
+                           f"Sign {account} in to the bridge browser (profile: {profile_dir()}) or change --account.")
     return shown_email or account
+
+
+def detect_signed_in_account(session: str = "agyh-setup") -> str | None:
+    """Read the signed-in Google account email from the current Gemini tab (no new tab, no clicks)."""
+    br = Browser(session=session)
+    js = ('[...document.querySelectorAll("a[aria-label^=\\"Google Account\\"]")]'
+          '.map(a=>a.getAttribute("aria-label")).join(" ")')
+    for attempt in range(5):
+        try:
+            shown = br.eval(js) or ""
+        except Exception:
+            return None
+        if shown:
+            m = re.search(r"[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}", str(shown))
+            if m:
+                return m.group(0)
+        if attempt < 4:
+            time.sleep(1)
+    return None
 
 
 def _find_connector_item(br: Browser, connector: str, tries: int = 4, delay: float = 0.5) -> tuple[str | None, list[str]]:
@@ -736,6 +764,7 @@ def start_chat(br: Browser, project: Path, qid: str, question: str, window: int,
 
 def probe_account(account: str | None = None, connector: str | None = None) -> dict:
     """Open Gemini for `account` in a new tab, inspect it, close the tab. Never sends a message.
+    Pass `account=""` to inspect the profile's default account; `None` uses the configured ACCOUNT.
     Returns {"account": <email shown>, "modes": {"auto": True, "fast": bool, "deep": bool, "code": bool},
              "task_mode": bool, "connector": bool, "url_prefix": "https://gemini.google.com/u/<n>"}"""
     account = ACCOUNT if account is None else account
