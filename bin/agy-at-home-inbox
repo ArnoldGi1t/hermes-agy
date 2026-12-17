@@ -1,11 +1,11 @@
 #!/usr/bin/python3 -I
-"""gemini-inbox: the Gemini side of the ask-gemini bridge.
+"""agy-at-home-inbox: the model side of the agy-at-home bridge.
 
-Gemini runs these through fatypc's run_command:
-  gemini-inbox answer <project> <qid> <<'END_OF_ANSWER'   save an answer (stdin), then wait
-  gemini-inbox wait <project>                              wait for the next question
+The model runs these through the connector's run_command:
+  agy-at-home-inbox answer <project> <qid> <<'END_OF_ANSWER'   save an answer (stdin), then wait
+  agy-at-home-inbox wait <project>                              wait for the next question
 Waiting blocks for up to ~90 seconds and prints the next unanswered question from
-<project>/.gemini/questions/, or NO_QUESTION, or SESSION_OVER once the session window closes.
+<project>/.agy-at-home/questions/, or NO_QUESTION, or SESSION_OVER once the session window closes.
 """
 import fcntl
 import json
@@ -16,6 +16,7 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
+STATE_FOLDER = ".agy-at-home"
 MAX_WAIT = 90
 
 
@@ -51,7 +52,7 @@ def mins(s: float) -> str:
 
 def wait(project: str) -> int:
     root = Path(project).resolve()
-    d = root / ".gemini"
+    d = root / STATE_FOLDER
     if not (d / "bridge.json").exists():
         print(f"SESSION_OVER: no bridge session in {root}. Stop and reply with one short line.")
         return 0
@@ -77,19 +78,19 @@ def wait(project: str) -> int:
                 save(d, st)
                 print(f"QUESTION {q.stem} (session ends in {mins(s['deadline'] - now)})\n"
                       f"Research it, then hand in your complete Markdown answer by piping it into "
-                      f"`gemini-inbox answer {root} {q.stem}` with run_command.\n"
+                      f"`agy-at-home-inbox answer {root} {q.stem}` with run_command.\n"
                       f"=== Question {q.stem} ===\n{q.read_text()}\n=== End of question ===")
                 return 0
             save(d, st)
             left = s["deadline"] - now
         if now - t0 >= min(MAX_WAIT, left):
-            print(f"NO_QUESTION yet (session ends in {mins(left)}). Run `gemini-inbox wait {root}` again now.")
+            print(f"NO_QUESTION yet (session ends in {mins(left)}). Run `agy-at-home-inbox wait {root}` again now.")
             return 0
         time.sleep(2)
 
 
 def answer(project: str, qid: str) -> int:
-    d = Path(project).resolve() / ".gemini"
+    d = Path(project).resolve() / STATE_FOLDER
     if not re.fullmatch(r"q\d+", qid) or not (d / "questions" / f"{qid}.md").exists():
         print(f"ERROR: there is no question {qid} in {d / 'questions'}.")
         return 1
@@ -104,7 +105,7 @@ def answer(project: str, qid: str) -> int:
     return wait(project)
 
 
-USAGE = "usage: gemini-inbox wait <project-dir> | gemini-inbox answer <project-dir> <qid> < answer.md"
+USAGE = "usage: agy-at-home-inbox wait <project-dir> | agy-at-home-inbox answer <project-dir> <qid> < answer.md"
 
 if __name__ == "__main__":
     a = sys.argv[1:]
