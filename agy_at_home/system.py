@@ -23,6 +23,8 @@ from agy_at_home import config
 
 SERVER_UNIT = "agy-at-home-server.service"   # always the literal unit server/install.sh writes,
 TUNNEL_UNIT = "agy-at-home-tunnel.service"   # never AGY_AT_HOME_SERVER_UNIT (that may name a foreign server)
+DISPLAY_UNIT = "agy-at-home-display.service"  # virtual display (Xvfb) setup starts on headless machines
+DISPLAY_NUM = ":99"
 DEFAULT_PORT = 8791
 MAX_PORT = 8891
 FUNNEL_HTTPS_PORTS = (443, 8443, 10000)
