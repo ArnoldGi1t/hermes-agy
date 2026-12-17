@@ -149,7 +149,42 @@ class CLITest(unittest.TestCase):
     def test_version(self):
         r = self.run_cli("--version")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(r.stdout.strip(), "agy-at-home 0.4.0")
+        self.assertEqual(r.stdout.strip(), "agy-at-home 0.5.0")
+
+    def test_help_and_uninstall_help(self):
+        r = self.run_cli("--help")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("agy-at-home uninstall", r.stdout)
+        r2 = self.run_cli("uninstall", "--help")
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        self.assertIn("--yes", r2.stdout)
+        self.assertIn("--keep-config", r2.stdout)
+
+    def test_server_start_and_restart_run_reset_failed_first(self):
+        from unittest import mock
+        from agy_at_home import cli
+
+        calls: list[list[str]] = []
+
+        def fake_run(cmd, *args, **kwargs):
+            calls.append(list(cmd))
+            rc = 1 if cmd[:3] == ["systemctl", "--user", "cat"] else 0
+            return subprocess.CompletedProcess(cmd, rc, "", "")
+
+        with (
+            mock.patch.object(cli.config, "server_install", return_value={"unit": "agy-at-home-server"}),
+            mock.patch("subprocess.run", side_effect=fake_run),
+        ):
+            self.assertEqual(cli._cmd_server(["start"]), 0)
+            self.assertEqual(cli._cmd_server(["restart"]), 0)
+
+        self.assertIn(["systemctl", "--user", "reset-failed", "agy-at-home-server"], calls)
+        reset_idx = calls.index(["systemctl", "--user", "reset-failed", "agy-at-home-server"])
+        enable_idx = calls.index(["systemctl", "--user", "enable", "--now", "agy-at-home-server"])
+        self.assertLess(reset_idx, enable_idx)
+        restart_idx = calls.index(["systemctl", "--user", "restart", "agy-at-home-server"])
+        last_reset_idx = len(calls) - 1 - calls[::-1].index(["systemctl", "--user", "reset-failed", "agy-at-home-server"])
+        self.assertLess(last_reset_idx, restart_idx)
 
     def test_ask_honours_default_model_from_config_and_env(self):
         conf = self.tmp / "model-config"

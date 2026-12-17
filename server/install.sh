@@ -18,6 +18,12 @@ usage() {
   sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'
 }
 
+ORIG_ARGS=("$@")
+if [ "${1:-}" = "-h" ] || [ "${1:-}" = "--help" ]; then
+  usage
+  exit 0
+fi
+
 URL="${1:-}"
 [ -n "$URL" ] && [[ "$URL" == https://* ]] || { usage; exit 1; }
 URL="${URL%/}"; URL="${URL%/mcp}"
@@ -59,6 +65,15 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
+if [ "$(id -u)" -eq 0 ]; then
+  if [ -n "${SUDO_USER:-}" ]; then
+    echo "error: don't run server/install.sh with sudo. Run it as $SUDO_USER." >&2
+  else
+    echo "error: don't run server/install.sh as root. Log in as a normal user and run it." >&2
+  fi
+  exit 2
+fi
+
 if [ "$MODE" != "full" ] && [ ! -d "$MODE" ]; then
   echo "error: sandbox folder does not exist: $MODE" >&2
   exit 1
@@ -95,6 +110,86 @@ EXISTING_STATE="$(existing_conf STATE_DIR)"
 PORT_VAL="${PORT:-${EXISTING_PORT:-8791}}"
 STATE_DIR="${STATE_DIR:-${EXISTING_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/agy-at-home}}"
 STATE_DIR="${STATE_DIR/#\~/$HOME}"
+
+# Refuse to start into a crash loop if another program already holds PORT_VAL.
+if command -v python3 >/dev/null; then
+  PORT_CHECK_OUT=""
+  if ! PORT_CHECK_OUT="$(python3 - "$PORT_VAL" "${EXISTING_PORT:-}" <<'PYEOF'
+import re, socket, subprocess, sys
+
+port = int(sys.argv[1])
+existing_port = sys.argv[2]
+
+
+def bindable(p: int) -> bool:
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s.bind(("127.0.0.1", p))
+        return True
+    except OSError:
+        return False
+    finally:
+        s.close()
+
+
+if bindable(port):
+    sys.exit(0)
+
+# Port is in use; check if our own unit holds it.
+ours = False
+try:
+    r = subprocess.run(
+        ["systemctl", "--user", "show", "agy-at-home-server.service",
+         "-p", "ActiveState", "-p", "MainPID", "-p", "ControlGroup"],
+        capture_output=True, text=True, timeout=5,
+    )
+    props = dict(line.split("=", 1) for line in r.stdout.splitlines() if "=" in line)
+    if props.get("ActiveState") == "active":
+        main_pid = int(props.get("MainPID") or 0)
+        cgroup = props.get("ControlGroup", "")
+        pid = None
+        try:
+            ss = subprocess.run(["ss", "-ltnpH", f"sport = :{port}"], capture_output=True, text=True, timeout=5)
+            m = re.search(r"pid=(\d+)", ss.stdout)
+            if m:
+                pid = int(m.group(1))
+        except OSError:
+            pass
+        if pid is not None:
+            if main_pid and pid == main_pid:
+                ours = True
+            elif cgroup:
+                try:
+                    ours = cgroup in open(f"/proc/{pid}/cgroup").read()
+                except OSError:
+                    ours = False
+        elif existing_port and existing_port == str(port):
+            ours = True
+except (OSError, subprocess.SubprocessError, ValueError):
+    pass
+
+if ours:
+    sys.exit(0)
+
+suggested = port + 1
+for cand in range(max(port + 1, 8792), 8892):
+    if bindable(cand):
+        suggested = cand
+        break
+print(suggested)
+sys.exit(1)
+PYEOF
+  )"; then
+    SUGGESTED="${PORT_CHECK_OUT:-$((PORT_VAL + 1))}"
+    printf 'error: port %s is used by another program; pick another: PORT=%s ./install.sh' "$PORT_VAL" "$SUGGESTED" >&2
+    for arg in "${ORIG_ARGS[@]}"; do
+      printf ' %q' "$arg" >&2
+    done
+    printf '\n' >&2
+    exit 1
+  fi
+fi
 
 mkdir -p "$CONF" "$UNITS" "$STATE_DIR"
 chmod 700 "$CONF" "$STATE_DIR"
@@ -194,6 +289,7 @@ elif [ "$NO_TUNNEL" -eq 1 ] && [ -f "$UNITS/agy-at-home-tunnel.service" ]; then
 fi
 
 systemctl --user daemon-reload
+systemctl --user reset-failed "${ENABLE[@]}" 2>/dev/null || true
 systemctl --user enable --now "${ENABLE[@]}"
 systemctl --user restart "${ENABLE[@]}"
 
@@ -211,5 +307,7 @@ else
   echo "Passphrase: (not generated yet — check 'agy-at-home server logs')"
 fi
 echo "Config:  $CONF/server.env   (edit, then ./run.sh restart)"
-loginctl show-user "$USER" -p Linger 2>/dev/null | grep -q yes || \
-  echo "Tip: run 'sudo loginctl enable-linger $USER' so the services start at boot without a login."
+if [ "${AGY_AT_HOME_SETUP:-}" != "1" ]; then
+  loginctl show-user "$USER" -p Linger 2>/dev/null | grep -q yes || \
+    echo "Tip: run 'sudo loginctl enable-linger $USER' so the services start at boot without a login."
+fi

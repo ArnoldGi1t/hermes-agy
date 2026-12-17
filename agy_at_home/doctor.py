@@ -11,7 +11,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-from agy_at_home import VERSION, config, runner
+from agy_at_home import VERSION, config, runner, system
 
 
 class Report:
@@ -93,6 +93,10 @@ def doctor(live: bool = False) -> int:
     print(f"agy-at-home {VERSION} setup check   (guide: {docs})")
 
     r.section("agy-at-home")
+    if os.geteuid() == 0:
+        sudo_user = os.environ.get("SUDO_USER")
+        fix = f"run without sudo (as {sudo_user}): agy-at-home doctor" if sudo_user else "run without sudo as your normal user"
+        r.line("warn", "running as root — this checks root's files, not yours", fix)
     r.line("ok", f"python {sys.version.split()[0]}, running {_self_path()}")
     if config.CONFIG.exists():
         r.line("ok", f"config file {config.CONFIG}")
@@ -109,8 +113,14 @@ def doctor(live: bool = False) -> int:
     f = config.server_install()
     env = f["env"]
     port = env.get("PORT", "8791")
+    try:
+        port_num = int(port)
+    except ValueError:
+        port_num = system.DEFAULT_PORT
     code, body = _get(f"http://127.0.0.1:{port}/health")
     healthy = code == 200
+    unit_name = f["unit"] if f["unit"].endswith(".service") else f"{f['unit']}.service"
+    port_ours = system.port_is_ours(port_num, unit=unit_name) if healthy else False
     if f["unit_found"]:
         state = subprocess.run(
             ["systemctl", "--user", "is-active", f["unit"]],
@@ -131,8 +141,14 @@ def doctor(live: bool = False) -> int:
     if not env:
         r.line("warn", f"can't read the server settings file {f['env_file']}",
                "server/install.sh writes it; without it agy-at-home assumes port 8791 and ~/.local/state/agy-at-home")
-    if healthy:
+    if healthy and port_ours:
         r.line("ok", f"answers on http://127.0.0.1:{port}/health")
+    elif healthy:
+        r.line(
+            "fail",
+            f"another program answers on http://127.0.0.1:{port}/health (not {unit_name})",
+            "rerun: agy-at-home setup --from server",
+        )
     else:
         r.line("fail", f"nothing answers on http://127.0.0.1:{port}/health ({code or body})",
                "start the server (see above) and check PORT in its settings file")
