@@ -1,17 +1,27 @@
 import hashlib
+import io
+import json
 import os
 import re
+import socket
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 BRIDGE = REPO_ROOT / "agy_at_home" / "bridge.py"
 INBOX = REPO_ROOT / "bin" / "agy-at-home-inbox"
+
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+from agy_at_home import bridge, runner  # noqa: E402
 
 
 def _clean_env(**extra: str) -> dict[str, str]:
@@ -76,7 +86,7 @@ class BridgeTest(unittest.TestCase):
             capture_output=True, text=True, env=_clean_env(), timeout=15,
         )
         self.assertEqual(r.returncode, 0, r.stderr)
-        for token in ("deep", "fast", "auto", "AGY_AT_HOME_CONNECTOR", "AGY_AT_HOME_ACCOUNT"):
+        for token in ("deep", "fast", "code", "auto", "AGY_AT_HOME_CONNECTOR", "AGY_AT_HOME_ACCOUNT"):
             self.assertIn(token, r.stdout)
         for hidden in ("neon", "hydrogen"):
             self.assertNotIn(hidden, r.stdout.lower())
@@ -102,6 +112,7 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(bridge.MODELS, {
             "deep": "Deeper analysis",
             "fast": "Everyday help",
+            "code": "Code & complex work",
             "auto": "Auto",
         })
         self.assertIsInstance(bridge.CDP_PORT, int)
@@ -184,6 +195,431 @@ class BridgeTest(unittest.TestCase):
             self.assertEqual(r_q2.returncode, 0, r_q2.stderr)
             self.assertEqual(r_q2.stdout.strip(), "second answer")
             self.assertIn("open session (", r_q2.stderr)
+
+
+class FakeBrowser:
+    """In-memory stand-in for bridge.Browser (no subprocesses, no real browser)."""
+
+    def __init__(
+        self,
+        *,
+        account_label: str = "Google Account: Test User (user@example.com)",
+        url: str = "https://gemini.google.com/u/1/app",
+        chat_url: str = "https://gemini.google.com/u/1/app/deadbeef",
+        initial_mode: str = "Auto",
+        allowed_modes: set[str] | None = None,
+        upgrade_on_locked: bool = True,
+        has_task: bool = True,
+        menu_items: list[str] | None = None,
+        blocking_dialog: dict | None = None,
+        reply: str = "",
+        banners: list[str] | None = None,
+    ) -> None:
+        self.account_label = account_label
+        self.url = url
+        self.chat_url = chat_url
+        self.mode = initial_mode
+        self.allowed_modes = allowed_modes if allowed_modes is not None else {"Auto"}
+        self.upgrade_on_locked = upgrade_on_locked
+        self.has_task = has_task
+        self.menu_items = menu_items if menu_items is not None else ["AGY at Home"]
+        self.blocking_dialog = blocking_dialog
+        self.reply = reply
+        self.banners = banners or []
+        self.menu_open = False
+        self.upgrade_modal_heading: str | None = None
+        self.mention_open = False
+        self.commands: list[tuple[str, ...]] = []
+        self.tab_closed = 0
+        self.sent_enter = False
+
+    def _snapshot(self) -> str:
+        lines: list[str] = []
+        if self.upgrade_modal_heading:
+            lines.append(f'heading "{self.upgrade_modal_heading}" [level=2]')
+            lines.append('button "Upgrade" [ref=e90]')
+            lines.append('button "Not now" [ref=e91]')
+            return "\n".join(lines)
+        lines.append(f'button "Open mode picker, currently {self.mode}" [ref=e1]')
+        if self.menu_open:
+            for idx, label in enumerate(("Auto", "Everyday help", "Deeper analysis", "Code & complex work"), start=10):
+                prefix = "Selected " if label == self.mode else ""
+                lines.append(f'menuitemradio "{prefix}{label}" [ref=e{idx}]')
+        if self.has_task:
+            lines.append('button "Task" [ref=e2]')
+        lines.append('textbox "Enter a prompt for Gemini" [ref=e3]')
+        if self.mention_open:
+            for idx, item in enumerate(self.menu_items, start=30):
+                lines.append(f'menuitem "{item}" [ref=e{idx}]')
+        return "\n".join(lines)
+
+    def run(self, *args: str, check: bool = True, timeout: int = 60) -> str:
+        self.commands.append(args)
+        if args[:2] == ("tab", "close"):
+            self.tab_closed += 1
+            return ""
+        if args[:2] == ("tab", "new"):
+            return ""
+        if args[:2] == ("get", "url"):
+            return self.chat_url if self.sent_enter else self.url
+        if args[:2] == ("snapshot", "-i"):
+            return self._snapshot()
+        if args[0] == "wait":
+            return ""
+        if args[:2] == ("click", "@e1"):
+            self.menu_open = True
+            return ""
+        if args[:2] == ("click", "@e91"):
+            self.upgrade_modal_heading = None
+            return ""
+        if args[:2] == ("find", "text") and len(args) >= 4 and args[3] == "click":
+            target = args[2]
+            self.menu_open = False
+            if target in self.allowed_modes:
+                self.mode = target
+            elif self.upgrade_on_locked:
+                self.upgrade_modal_heading = (
+                    "Unlock more models" if target == "Everyday help" else f"Unlock {target}"
+                )
+            return ""
+        if args[0] == "type" and len(args) >= 3 and args[2].startswith("@"):
+            self.mention_open = True
+            return ""
+        if args[:2] == ("press", "Escape"):
+            self.menu_open = False
+            self.mention_open = False
+            self.upgrade_modal_heading = None
+            return ""
+        if args[:2] == ("press", "Enter"):
+            self.sent_enter = True
+            return ""
+        return ""
+
+    def wait_fn(self, js: str, timeout_ms: int) -> None:
+        return None
+
+    def eval(self, js: str):
+        if "Google Account" in js:
+            return self.account_label
+        if '[role="dialog"]' in js:
+            if self.upgrade_modal_heading:
+                return {
+                    "heading": self.upgrade_modal_heading,
+                    "text": f"{self.upgrade_modal_heading}\nFrontier-level reasoning\nUpgrade\nNot now",
+                }
+            return self.blocking_dialog
+        if "^not now$" in js:
+            if self.upgrade_modal_heading:
+                self.upgrade_modal_heading = None
+                return True
+            return False
+        return None
+
+    def try_ref(self, pattern: str, tries: int = 2, delay: float = 0.5) -> str | None:
+        m = re.search(pattern + r'[^\n]*?\bref=(e\d+)', self.run("snapshot", "-i"))
+        return "@" + m.group(1) if m else None
+
+    def ref(self, pattern: str, tries: int = 10) -> str:
+        found = self.try_ref(pattern, tries=1, delay=0)
+        if found:
+            return found
+        raise RuntimeError(f"couldn't find {pattern!r} on the page")
+
+    def generating(self) -> bool:
+        return False
+
+    def allow_prompts(self) -> bool:
+        return False
+
+    def last_reply(self) -> str:
+        return self.reply
+
+    def page_banners(self) -> list[str]:
+        return list(self.banners)
+
+
+class _HealthHandler(BaseHTTPRequestHandler):
+    status_code = 200
+
+    def do_GET(self) -> None:
+        if self.path == "/health":
+            self.send_response(self.status_code)
+            self.end_headers()
+            self.wfile.write(b"ok")
+        else:
+            self.send_response(404)
+            self.end_headers()
+
+    def log_message(self, fmt: str, *args) -> None:
+        pass
+
+
+def _free_closed_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+class BridgePlansAndErrorsTest(unittest.TestCase):
+    def test_upgrade_modal_detected_dismissed_and_raises_plan_error(self) -> None:
+        fb = FakeBrowser(allowed_modes={"Auto"}, upgrade_on_locked=True, has_task=False)
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(bridge, "ensure_browser"), \
+                mock.patch("time.sleep"):
+            with self.assertRaises(bridge.PlanError) as ctx:
+                bridge.start_chat(fb, Path(tmp), "q1", "hello", 0, "deep", task=False, account="")
+            self.assertEqual(ctx.exception.exit_code, 5)
+            self.assertIn("Deeper analysis", str(ctx.exception))
+            self.assertIn("-m auto", str(ctx.exception))
+            # Modal was dismissed via "Not now" (@e91)
+            self.assertIsNone(fb.upgrade_modal_heading)
+            self.assertIn(("click", "@e91"), fb.commands)
+
+    def test_mode_stays_on_auto_without_modal_raises_plan_error(self) -> None:
+        fb = FakeBrowser(allowed_modes={"Auto"}, upgrade_on_locked=False)
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(bridge, "ensure_browser"), \
+                mock.patch("time.sleep"):
+            with self.assertRaises(bridge.PlanError) as ctx:
+                bridge.start_chat(fb, Path(tmp), "q1", "hello", 0, "code", task=False, account="")
+            self.assertEqual(ctx.exception.exit_code, 5)
+            self.assertIn("Code & complex work", str(ctx.exception))
+
+    def test_task_mode_fallback_logs_and_continues(self) -> None:
+        fb = FakeBrowser(allowed_modes={"Auto"}, has_task=False, menu_items=["AGY at Home"])
+        err = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(bridge, "ensure_browser"), \
+                mock.patch("time.sleep"), \
+                redirect_stderr(err):
+            url = bridge.start_chat(fb, Path(tmp), "q1", "hello", 0, "auto", task=True, account="")
+        self.assertEqual(url, fb.chat_url)
+        self.assertIn("this account has no Task mode; using Chat", err.getvalue())
+
+    def test_blocking_dialog_before_prompt_reports_heading_and_text(self) -> None:
+        fb = FakeBrowser(
+            allowed_modes={"Auto"},
+            has_task=False,
+            blocking_dialog={"heading": "Verify it's you", "text": "Verify it's you\nPlease confirm your account."},
+        )
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(bridge, "ensure_browser"), \
+                mock.patch("time.sleep"):
+            with self.assertRaises(RuntimeError) as ctx:
+                bridge.start_chat(fb, Path(tmp), "q1", "hello", 0, "auto", task=False, account="")
+            self.assertIn("Verify it's you", str(ctx.exception))
+            self.assertIn("Please confirm your account.", str(ctx.exception))
+
+    def test_connector_missing_raises_exit_6_and_lists_menu_items(self) -> None:
+        fb = FakeBrowser(allowed_modes={"Auto"}, has_task=False, menu_items=["Google Drive", "YouTube"])
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(bridge, "ensure_browser"), \
+                mock.patch("time.sleep"):
+            with self.assertRaises(bridge.ConnectorError) as ctx:
+                bridge.start_chat(fb, Path(tmp), "q1", "hello", 0, "auto", task=False, account="", connector="AGY at Home")
+            self.assertEqual(ctx.exception.exit_code, 6)
+            msg = str(ctx.exception)
+            self.assertIn('No connector named "AGY at Home"', msg)
+            self.assertIn("agy-at-home setup", msg)
+            self.assertIn("AGY_AT_HOME_CONNECTOR", msg)
+            self.assertIn("Google Drive", msg)
+            self.assertIn("YouTube", msg)
+
+    def test_limit_pattern_matching(self) -> None:
+        positives = [
+            "You've reached your limit for Deeper analysis. Try again tomorrow at 3:00 PM.",
+            "You reached your usage limit. Try again later.",
+            "Daily limit for this model reached. Try again at 10:00 AM.",
+            "Please try again after 5:00 PM.",
+            "High demand right now. Try again in 2 hours.",
+            "We've switched to Everyday help until your limit resets.",
+            "Upgrade to Google AI Pro for higher limits.",
+            "You have reached the hourly limit on this account.",
+        ]
+        for sample in positives:
+            got = bridge.extract_limit_message(sample)
+            self.assertIsNotNone(got, f"should match: {sample!r}")
+
+        negatives = [
+            "Here is the summary of bridge.py. Everything looks clean.",
+            "All 12 tests passed in 0.4s.",
+            "",
+        ]
+        for sample in negatives:
+            self.assertIsNone(bridge.extract_limit_message(sample), f"should not match: {sample!r}")
+
+    def test_usage_limit_in_turn_exits_7_never_saved_as_answer(self) -> None:
+        fb = FakeBrowser(
+            allowed_modes={"Auto"},
+            has_task=False,
+            menu_items=["AGY at Home"],
+            banners=["You've reached your limit for Deeper analysis. Try again tomorrow."],
+            reply="",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Advance time past the 60s startup threshold and 15s check interval cleanly
+            t_vals = iter([1000.0, 1000.0, 1000.0, 1000.0, 1070.0, 1070.0, 1090.0, 1090.0, 1110.0, 1110.0])
+            cur = [1000.0]
+
+            def fake_time() -> float:
+                try:
+                    cur[0] = next(t_vals)
+                except StopIteration:
+                    cur[0] += 20.0
+                return cur[0]
+
+            err = io.StringIO()
+            with mock.patch.dict(os.environ, {"AGY_AT_HOME_SKIP_SERVER_CHECK": "1"}), \
+                    mock.patch.object(bridge, "Browser", return_value=fb), \
+                    mock.patch.object(bridge, "ensure_browser"), \
+                    mock.patch("time.time", side_effect=fake_time), \
+                    mock.patch("time.sleep"), \
+                    redirect_stderr(err):
+                code = bridge.main(["-C", tmp, "--new", "--window", "0", "--model", "auto", "hello"])
+            self.assertEqual(code, 7, err.getvalue())
+            self.assertIn("You've reached your limit for Deeper analysis", err.getvalue())
+            self.assertFalse((root / ".agy-at-home" / "answers" / "q1.md").exists())
+
+    def test_silent_mode_switch_warning_after_answer(self) -> None:
+        fb = FakeBrowser(allowed_modes={"Deeper analysis", "Everyday help"}, initial_mode="Deeper analysis")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ans_path = root / ".agy-at-home" / "answers" / "q1.md"
+
+            def fake_start_chat(*args, **kwargs):
+                ans_path.parent.mkdir(parents=True, exist_ok=True)
+                ans_path.write_text("Here is the answer.\n")
+                fb.mode = "Everyday help"  # Gemini silently switched modes
+                return fb.chat_url
+
+            err, out = io.StringIO(), io.StringIO()
+            with mock.patch.dict(os.environ, {"AGY_AT_HOME_SKIP_SERVER_CHECK": "1"}), \
+                    mock.patch.object(bridge, "Browser", return_value=fb), \
+                    mock.patch.object(bridge, "start_chat", side_effect=fake_start_chat), \
+                    mock.patch("time.sleep"), \
+                    redirect_stderr(err), redirect_stdout(out):
+                code = bridge.main(["-C", tmp, "--new", "--window", "0", "--model", "deep", "hello"])
+            self.assertEqual(code, 0, err.getvalue())
+            self.assertIn("Here is the answer.", out.getvalue())
+            self.assertIn("Gemini switched this chat to Everyday help", err.getvalue())
+
+    def test_server_health_check_local_and_public(self) -> None:
+        server = HTTPServer(("127.0.0.1", 0), _HealthHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        closed_port = _free_closed_port()
+        try:
+            # 1. Local + public both healthy
+            with mock.patch.dict(os.environ, {"AGY_AT_HOME_SKIP_SERVER_CHECK": "0", "AGY_AT_HOME_STRIP_PROXY": "1"}), \
+                    mock.patch.object(bridge, "_server_install", return_value={"env": {"PORT": str(port), "PUBLIC_URL": f"http://127.0.0.1:{port}"}}):
+                bridge.check_mcp_server()
+
+            # 2. Local healthy, no PUBLIC_URL -> skips public check with debug log
+            err = io.StringIO()
+            with mock.patch.dict(os.environ, {"AGY_AT_HOME_SKIP_SERVER_CHECK": "0"}), \
+                    mock.patch.object(bridge, "_server_install", return_value={"env": {"PORT": str(port)}}), \
+                    redirect_stderr(err):
+                bridge.check_mcp_server()
+            self.assertIn("skipping public health check", err.getvalue())
+
+            # 3. Local closed port -> ServerError (exit 8)
+            with mock.patch.dict(os.environ, {"AGY_AT_HOME_SKIP_SERVER_CHECK": "0"}), \
+                    mock.patch.object(bridge, "_server_install", return_value={"env": {"PORT": str(closed_port)}}):
+                with self.assertRaises(bridge.ServerError) as ctx:
+                    bridge.check_mcp_server()
+                self.assertEqual(ctx.exception.exit_code, 8)
+                self.assertIn("agy-at-home server start", str(ctx.exception))
+
+            # 4. Local healthy, public closed -> ServerError (exit 8)
+            with mock.patch.dict(os.environ, {"AGY_AT_HOME_SKIP_SERVER_CHECK": "0", "AGY_AT_HOME_STRIP_PROXY": "1"}), \
+                    mock.patch.object(bridge, "_server_install", return_value={"env": {"PORT": str(port), "PUBLIC_URL": f"http://127.0.0.1:{closed_port}"}}):
+                with self.assertRaises(bridge.ServerError) as ctx:
+                    bridge.check_mcp_server()
+                self.assertEqual(ctx.exception.exit_code, 8)
+                self.assertIn("agy-at-home server status", str(ctx.exception))
+
+            # 5. Skipped with AGY_AT_HOME_SKIP_SERVER_CHECK=1 even on closed port
+            with mock.patch.dict(os.environ, {"AGY_AT_HOME_SKIP_SERVER_CHECK": "1"}), \
+                    mock.patch.object(bridge, "_server_install", return_value={"env": {"PORT": str(closed_port)}}):
+                bridge.check_mcp_server()
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_exit_code_mapping_and_runner_hints(self) -> None:
+        cases = [
+            (bridge.PlanError("locked"), 5),
+            (bridge.ConnectorError("missing"), 6),
+            (bridge.UsageLimitError("limit"), 7),
+            (bridge.ServerError("down"), 8),
+            (RuntimeError("generic"), 1),
+        ]
+        for exc, expected in cases:
+            err = io.StringIO()
+            with mock.patch.object(bridge, "_main", side_effect=exc), redirect_stderr(err):
+                self.assertEqual(bridge.main([]), expected)
+            self.assertIn(str(exc), err.getvalue())
+
+        for code in (1, 3, 4, 5, 6, 7, 8):
+            self.assertIn(code, runner.EXIT_HINTS)
+        self.assertNotIn("probably used up", runner.EXIT_HINTS[3])
+
+    def test_probe_account_free_and_paid_and_cli_json(self) -> None:
+        # Free account: only Auto works, no Task mode, connector present, restores Auto, closes tab
+        fb_free = FakeBrowser(
+            account_label="Google Account: Free User (free@example.com)",
+            url="https://gemini.google.com/u/2/app",
+            allowed_modes={"Auto"},
+            has_task=False,
+            menu_items=["AGY at Home"],
+        )
+        with mock.patch.object(bridge, "ensure_browser"), \
+                mock.patch.object(bridge, "Browser", return_value=fb_free), \
+                mock.patch("time.sleep"):
+            info = bridge.probe_account(account="", connector="AGY at Home")
+        self.assertEqual(info, {
+            "account": "free@example.com",
+            "modes": {"auto": True, "fast": False, "deep": False, "code": False},
+            "task_mode": False,
+            "connector": True,
+            "url_prefix": "https://gemini.google.com/u/2",
+        })
+        self.assertEqual(fb_free.mode, "Auto")
+        self.assertEqual(fb_free.tab_closed, 1)
+        self.assertFalse(fb_free.sent_enter)
+
+        # Paid account via main(["--probe"]) prints JSON and restores Auto
+        fb_paid = FakeBrowser(
+            account_label="Google Account: Paid User (paid@example.com)",
+            url="https://gemini.google.com/u/0/app",
+            allowed_modes={"Auto", "Everyday help", "Deeper analysis", "Code & complex work"},
+            has_task=True,
+            menu_items=["AGY at Home"],
+        )
+        out = io.StringIO()
+        with mock.patch.object(bridge, "ensure_browser"), \
+                mock.patch.object(bridge, "Browser", return_value=fb_paid), \
+                mock.patch("time.sleep"), \
+                redirect_stdout(out):
+            rc = bridge.main(["--probe"])
+        self.assertEqual(rc, 0)
+        parsed = json.loads(out.getvalue())
+        self.assertEqual(parsed["modes"], {"auto": True, "fast": True, "deep": True, "code": True})
+        self.assertTrue(parsed["task_mode"])
+        self.assertTrue(parsed["connector"])
+        self.assertEqual(fb_paid.mode, "Auto")
+        self.assertEqual(fb_paid.tab_closed, 1)
+
+        # Tab still closed if an error occurs mid-probe
+        fb_err = FakeBrowser()
+        fb_err.wait_fn = mock.Mock(side_effect=RuntimeError("boom"))
+        with mock.patch.object(bridge, "ensure_browser"), \
+                mock.patch.object(bridge, "Browser", return_value=fb_err):
+            with self.assertRaises(RuntimeError):
+                bridge.probe_account()
+        self.assertEqual(fb_err.tab_closed, 1)
 
 
 if __name__ == "__main__":
