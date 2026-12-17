@@ -94,7 +94,8 @@ class ProtocolTest(unittest.TestCase):
         (self.tmp / "a").mkdir()
         (self.tmp / "b").mkdir()
         self.env = dict(
-            os.environ,
+            # Nothing inherited from this machine's config or from other test modules in this process
+            {k: v for k, v in os.environ.items() if not k.startswith("AGY_AT_HOME_")},
             AGY_AT_HOME_BRIDGE=str(fake),
             AGY_AT_HOME_ACTIVITY=str(self.tmp / "activity.jsonl"),
             AGY_AT_HOME_CACHE=str(self.tmp / "cache"),

@@ -10,9 +10,10 @@ import uuid
 from agy_at_home import VERSION, config, runner
 from agy_at_home.runner import Session, Sink, valid_sid
 
-DEFAULT_MODEL = "deep"
+DEFAULT_MODEL = config.DEFAULT_MODEL
 MODELS = [
     {"modelId": "deep", "name": "Deeper analysis"},
+    {"modelId": "code", "name": "Code & complex work"},
     {"modelId": "fast", "name": "Fast"},
     {"modelId": "auto", "name": "Auto (the web app picks)"},
 ]

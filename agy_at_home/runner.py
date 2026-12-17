@@ -13,8 +13,12 @@ from agy_at_home import config
 
 EXIT_HINTS = {
     1: "timeout, browser or account error",
-    3: "the model had no tools after a retry (tool quota is probably used up)",
+    3: "Gemini reported no tools in this chat after a retry (connector off, tool-call limit, or server restarted)",
     4: "no live session (--inbox-only)",
+    5: "plan or mode not available for this account",
+    6: "connector missing in this account",
+    7: "usage limit reached",
+    8: "MCP server or tunnel is down",
 }
 SAVED = ("cwd", "model", "started", "chat", "qids")
 HISTORY_KEEP = 6
@@ -48,7 +52,7 @@ class Session:
         self,
         id: str,
         cwd: str,
-        model: str = "deep",
+        model: str = "",
         started: bool = False,
         chat: str | None = None,
         qids: list[str] | None = None,
@@ -62,7 +66,7 @@ class Session:
             raise ValueError(f"invalid session id: {id!r}")
         self.id = id
         self.cwd = cwd or os.getcwd()
-        self.model = model
+        self.model = model or config.DEFAULT_MODEL
         self.started = started
         self.chat = chat
         self.qids: list[str] = list(qids or [])
@@ -90,12 +94,12 @@ class Session:
         try:
             data = json.loads((config.SESS_DIR / f"{sid}.json").read_text())
         except (OSError, ValueError):
-            data = {"cwd": cwd, "model": "deep", "started": True}  # loaded => it ran before
+            data = {"cwd": cwd, "model": config.DEFAULT_MODEL, "started": True}  # loaded => it ran before
         resolved_cwd = cwd or data.get("cwd") or os.getcwd()
         return cls(
             id=sid,
             cwd=resolved_cwd,
-            model=data.get("model") or "deep",
+            model=data.get("model") or config.DEFAULT_MODEL,
             started=bool(data.get("started", False)),
             chat=data.get("chat"),
             qids=data.get("qids") or [],
@@ -165,10 +169,11 @@ def close_tab(session: Session) -> None:
 def evidence_paths(rec: dict) -> list[str]:
     """Absolute paths a tool call touches: path/cwd args plus absolute paths in a command."""
     a = rec.get("args") or {}
-    out = [v for k in ("path", "cwd") if isinstance(v := a.get(k), str) and v.startswith("/")]
+    sandboxed = config.sandbox_root() is not None   # there, relative paths are relative to /workspace
+    out = [v for k in ("path", "cwd") if isinstance(v := a.get(k), str) and (v.startswith("/") or sandboxed)]
     if isinstance(a.get("command"), str):
         out += ABS_PATH.findall(a["command"])
-    return [os.path.normpath(x) for x in out]
+    return [os.path.normpath(config.to_host_path(x)) for x in out]
 
 
 def under(path: str, root: str) -> bool:

@@ -1,8 +1,9 @@
 #!/usr/bin/python3 -I
 """agy-at-home bridge: hand a question or task about a folder on this computer to the Gemini web app.
 
-  agy-at-home bridge [-C DIR] [--model deep|fast|auto] [--task] [--new] [--window MIN]
+  agy-at-home bridge [-C DIR] [--model deep|fast|code|auto] [--task] [--new] [--window MIN]
                      [--timeout SEC] [--account EMAIL] [--print-prompt] "question"
+  agy-at-home bridge --probe [--account EMAIL]
   (--window 0 = one-shot: the model hands in one answer and stops, no follow-up loop)
   echo "question" | agy-at-home bridge -C DIR
 
@@ -12,20 +13,32 @@ run_command); otherwise a new chat is opened in the dedicated browser and told a
 and the question. The model answers by writing DIR/.agy-at-home/answers/qN.md; this command waits
 for that file and prints it. Session details go to stderr; only the answer goes to stdout.
 
+Exit codes:
+  0  answered (or --probe / --print-prompt succeeded)
+  1  timeout, browser, or account error
+  2  usage error
+  3  Gemini reported no tools in the chat after a retry
+  4  --inbox-only found no open session
+  5  plan or mode not available for this account
+  6  configured connector missing in this account
+  7  usage limit reached
+  8  MCP server or tunnel is down
+
 Settings (environment variables; all optional except the connector name if you renamed it):
-  AGY_AT_HOME_ACCOUNT          Google account to use (also --account). If set, the command stops
-                               when the page shows a different account. If unset, the browser's
-                               default account is used.
-  AGY_AT_HOME_CONNECTOR        the connector's name in the web app (default "AGY at Home")
-  AGY_AT_HOME_CDP_PORT         browser remote-debugging port (default 9226)
-  AGY_AT_HOME_BROWSER          Chrome/Chromium executable (default: first of google-chrome,
-                               google-chrome-stable, chromium, chromium-browser)
-  AGY_AT_HOME_BROWSER_PROFILE  browser user-data dir (default ~/.config/agy-at-home/browser-profile)
-  AGY_AT_HOME_BROWSER_ARGS     extra browser flags, space separated
-  AGY_AT_HOME_DISPLAY          DISPLAY to give the browser and agent-browser when the shell has
-                               none (e.g. :99)
-  AGY_AT_HOME_AGENT_BROWSER    the agent-browser command (default "agent-browser")
-  AGY_AT_HOME_STRIP_PROXY      set to 1 to remove http(s)_proxy variables from browser processes
+  AGY_AT_HOME_ACCOUNT            Google account to use (also --account). If set, the command stops
+                                 when the page shows a different account. If unset, the browser's
+                                 default account is used.
+  AGY_AT_HOME_CONNECTOR          the connector's name in the web app (default "AGY at Home")
+  AGY_AT_HOME_CDP_PORT           browser remote-debugging port (default 9226)
+  AGY_AT_HOME_BROWSER            Chrome/Chromium executable (default: first of google-chrome,
+                                 google-chrome-stable, chromium, chromium-browser)
+  AGY_AT_HOME_BROWSER_PROFILE    browser user-data dir (default ~/.config/agy-at-home/browser-profile)
+  AGY_AT_HOME_BROWSER_ARGS       extra browser flags, space separated
+  AGY_AT_HOME_DISPLAY            DISPLAY to give the browser and agent-browser when the shell has
+                                 none (e.g. :99)
+  AGY_AT_HOME_AGENT_BROWSER      the agent-browser command (default "agent-browser")
+  AGY_AT_HOME_STRIP_PROXY        set to 1 to remove http(s)_proxy variables from browser/health calls
+  AGY_AT_HOME_SKIP_SERVER_CHECK  set to 1 to skip the MCP server health check before opening a chat
 
 Using a browser your own way: --print-prompt just prints the prompt to paste into the chat, then
 you wait for DIR/.agy-at-home/answers/qN.md yourself.
@@ -60,9 +73,30 @@ CONNECTOR_TYPED = "@" + (CONNECTOR.split()[0] if CONNECTOR.split() else CONNECTO
 MODELS = {
     "deep": "Deeper analysis",
     "fast": "Everyday help",
+    "code": "Code & complex work",
     "auto": "Auto",
 }
 _MODEL_ALIASES = {"neon": "deep", "hydrogen": "fast"}
+
+
+class BridgeError(RuntimeError):
+    exit_code = 1
+
+
+class PlanError(BridgeError):
+    exit_code = 5
+
+
+class ConnectorError(BridgeError):
+    exit_code = 6
+
+
+class UsageLimitError(BridgeError):
+    exit_code = 7
+
+
+class ServerError(BridgeError):
+    exit_code = 8
 
 
 def _connector_pattern(name: str) -> str:
@@ -73,7 +107,7 @@ def _connector_pattern(name: str) -> str:
 
 
 _CONN_PAT = _connector_pattern(CONNECTOR)
-# Replies when the model has no usable tools in a turn (e.g. its tool-call quota is used up).
+# Replies when the model has no usable tools in a turn (e.g. connector off, limit, server restart).
 NO_TOOLS = re.compile(
     r"tool calls? remaining|no (\S+ ){0,3}tool( call)?s? (are |is )?(available|accessible)"
     r"|(tool execution|tools?\b[^.]{0,80}?) (isn't|is not|aren't|are not) available"
@@ -81,6 +115,18 @@ NO_TOOLS = re.compile(
     rf"|don't have access to (a |the )?(vm|{_CONN_PAT}|tools)",
     re.I,
 )
+USAGE_LIMIT = re.compile(
+    r"reached (?:your|the) (?:[\w\s-]{0,30})?limit"
+    r"|usage limit"
+    r"|limit for\b"
+    r"|try again (?:later|tomorrow|at\b|after\b|in\b)"
+    r"|switched to\b"
+    r"|upgrade to\b",
+    re.I,
+)
+# In the chat reply itself only unmistakable wording counts: a normal answer may say "upgrade to Python 3.12".
+REPLY_LIMIT = re.compile(
+    r"reached (?:your|the) (?:[\w\s-]{0,30})?limit|usage limit|try again (?:later|tomorrow)", re.I)
 STARTUP_GRACE = 600        # a new session may take this long before its first heartbeat
 HEARTBEAT_STALE = 300      # an existing session counts as dead after this much silence
 
@@ -236,9 +282,9 @@ def alive(s: dict, now: float) -> bool:
 
 
 class Browser:
-    def __init__(self, project: Path):
-        self.base = AGENT_BROWSER + ["--session", browser_session(project),
-                                     "--cdp", str(CDP_PORT), "--pin-tab"]
+    def __init__(self, project: Path | None = None, *, session: str | None = None):
+        sess = session or browser_session(project if project is not None else Path.cwd())
+        self.base = AGENT_BROWSER + ["--session", sess, "--cdp", str(CDP_PORT), "--pin-tab"]
 
     def run(self, *args: str, check: bool = True, timeout: int = 60) -> str:
         r = subprocess.run(self.base + list(args), capture_output=True, text=True, timeout=timeout,
@@ -268,12 +314,19 @@ class Browser:
         except ValueError:
             return None
 
-    def ref(self, pattern: str, tries: int = 10) -> str:
-        for _ in range(tries):     # parts of the page render a moment after the editor
+    def try_ref(self, pattern: str, tries: int = 2, delay: float = 0.5) -> str | None:
+        for i in range(tries):
             m = re.search(pattern + r'[^\n]*?\bref=(e\d+)', self.run("snapshot", "-i"))
             if m:
                 return "@" + m.group(1)
-            time.sleep(1)
+            if i + 1 < tries:
+                time.sleep(delay)
+        return None
+
+    def ref(self, pattern: str, tries: int = 10) -> str:
+        found = self.try_ref(pattern, tries=tries, delay=1.0)
+        if found:
+            return found
         raise RuntimeError(f"couldn't find {pattern!r} on the page")
 
     def generating(self) -> bool:
@@ -287,6 +340,17 @@ class Browser:
 
     def last_reply(self) -> str:
         return self.eval('[...document.querySelectorAll("message-content")].pop()?.innerText || ""') or ""
+
+    def page_banners(self) -> list[str]:
+        res = self.eval(
+            '[...document.querySelectorAll(\'[role="alert"],[role="status"],.mat-mdc-snack-bar-container,'
+            '.mdc-snackbar,[class*="toast"],[class*="banner"],[class*="limit"]\')]'
+            '.filter(el=>{if(el.closest("header,nav"))return false;'
+            'const r=el.getBoundingClientRect(),s=getComputedStyle(el);'
+            'return r.width>0&&r.height>0&&s.visibility!=="hidden"&&s.display!=="none";})'
+            '.map(el=>(el.innerText||"").trim()).filter(Boolean)'
+        )
+        return [str(x) for x in res] if isinstance(res, list) else []
 
 
 def _env() -> dict:
@@ -331,7 +395,23 @@ def ensure_browser() -> None:
                        f"AGY_AT_HOME_BROWSER_ARGS, AGY_AT_HOME_DISPLAY; log: {BROWSER_LOG})")
 
 
+class OutsideSandboxError(BridgeError):
+    exit_code = 2
+
+
+def model_project_path(project: Path) -> str:
+    """The project path as the model sees it (a sandboxed server shows its folder as /workspace)."""
+    cfg = _config()
+    shown = cfg.to_model_path(str(project))
+    if shown is None:
+        raise OutsideSandboxError(
+            f"{project} is outside the folder the MCP server shares with the model ({cfg.sandbox_root()}), "
+            "so the model can't see it. Use a folder inside it, or switch the server to full access.")
+    return shown
+
+
 def prompt_text(project: Path, qid: str, question: str, window: int) -> str:
+    project = model_project_path(project)
     return f""" You're being consulted by another coding agent (Claude Code or similar) through files. The project it's asking about is on this computer at:
 {project}
 
@@ -354,7 +434,202 @@ def chat_url(account: str) -> str:
     return "https://gemini.google.com/app?authuser=" + urllib.parse.quote(account)
 
 
-def check_account(br: Browser, account: str) -> None:
+def _config():
+    try:
+        from agy_at_home import config
+    except ImportError:
+        root = str(Path(__file__).resolve().parent.parent)
+        if root not in sys.path:
+            sys.path.insert(0, root)
+        from agy_at_home import config
+    return config
+
+
+def _server_install() -> dict:
+    return _config().server_install()
+
+
+def _http_health_ok(url: str, timeout: float, *, use_proxy: bool) -> bool:
+    opener = (
+        urllib.request.build_opener()
+        if use_proxy
+        else urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    )
+    try:
+        # A named user agent: Cloudflare's bot protection answers 403 to the default "Python-urllib"
+        req = urllib.request.Request(url, headers={"User-Agent": "agy-at-home"})
+        with opener.open(req, timeout=timeout) as resp:
+            return 200 <= getattr(resp, "status", 200) < 400
+    except (OSError, ValueError):
+        return False
+
+
+def check_mcp_server() -> None:
+    if os.environ.get("AGY_AT_HOME_SKIP_SERVER_CHECK") == "1":
+        return
+    info = _server_install()
+    env_map = info.get("env") or {}
+    port = (env_map.get("PORT") or "8791").strip() or "8791"
+    public_url = (env_map.get("PUBLIC_URL") or "").strip().rstrip("/")
+
+    t0 = time.monotonic()
+    local_url = f"http://127.0.0.1:{port}/health"
+    if not _http_health_ok(local_url, timeout=3.0, use_proxy=False):
+        raise ServerError(
+            f'The MCP server isn\'t running ({local_url}). Start it with "agy-at-home server start".'
+        )
+
+    if not public_url:
+        pass   # no public URL known (server run by hand); only the local check applies
+        return
+
+    remaining = max(1.0, min(5.0, 6.0 - (time.monotonic() - t0)))
+    use_proxy = os.environ.get("AGY_AT_HOME_STRIP_PROXY") != "1"
+    if not _http_health_ok(f"{public_url}/health", timeout=remaining, use_proxy=use_proxy):
+        raise ServerError(
+            f'The server is running but {public_url} doesn\'t reach it; '
+            'check the tunnel ("agy-at-home server status").'
+        )
+
+
+def _read_picker_mode(snap: str) -> str:
+    m = re.search(r'button "Open mode picker, currently ([^"]+)"', snap)
+    return m.group(1).strip() if m else ""
+
+
+def _mode_matches(current: str, want: str, alias: str | None = None) -> bool:
+    if not current:
+        return False
+    cur = current.lower()
+    return cur == want.lower() or (alias is not None and (cur == alias.lower() or cur.endswith(" " + alias.lower())))
+
+
+def _visible_dialog(br: Browser) -> dict | None:
+    res = br.eval(
+        '(()=>{const ds=[...document.querySelectorAll(\'[role="dialog"],[aria-modal="true"]\')].filter(el=>{'
+        'const r=el.getBoundingClientRect(),s=getComputedStyle(el);'
+        'return r.width>0&&r.height>0&&s.visibility!=="hidden"&&s.display!=="none"&&s.opacity!=="0";});'
+        'if(!ds.length)return null;const d=ds[ds.length-1];'
+        'const h=d.querySelector(\'h1,h2,h3,[role="heading"]\');'
+        'return {heading:(h?.innerText||"").trim(),text:(d.innerText||"").trim()};})()'
+    )
+    return res if isinstance(res, dict) else None
+
+
+def _detect_upgrade_modal(snap: str, dialog: dict | None = None) -> tuple[bool, str | None]:
+    not_now = re.search(r'button "Not now"[^\n]*?\bref=(e\d+)', snap, re.I)
+    not_now_ref = "@" + not_now.group(1) if not_now else None
+    snap_unlock = bool(re.search(r'heading "Unlock\b[^"]*"', snap, re.I))
+    snap_pair = bool(re.search(r'button "Upgrade\b[^"]*"', snap, re.I)) and bool(not_now)
+    dlg_unlock = False
+    if dialog:
+        h = (dialog.get("heading") or "").strip()
+        t = (dialog.get("text") or "").strip()
+        dlg_unlock = bool(re.match(r"^Unlock\b", h, re.I)) or (
+            bool(re.search(r"\bUpgrade\b", t, re.I)) and bool(re.search(r"\bNot now\b", t, re.I))
+        )
+    return (snap_unlock or snap_pair or dlg_unlock), not_now_ref
+
+
+def _dismiss_upgrade_modal(br: Browser, not_now_ref: str | None = None) -> None:
+    if not_now_ref:
+        br.run("click", not_now_ref, check=False)
+    else:
+        clicked = br.eval(
+            '(()=>{const b=[...document.querySelectorAll("button")]'
+            '.find(b=>/^not now$/i.test((b.innerText||"").trim())&&!b.disabled);'
+            'if(b){b.click();return true;}return false;})()'
+        )
+        if not clicked:
+            br.run("press", "Escape", check=False)
+    br.run("wait", "400", check=False)
+
+
+def _select_mode(br: Browser, want: str, alias: str | None = None) -> tuple[bool, str, bool]:
+    """Select `want` in the mode picker. Returns (matched, final_mode, asked_upgrade)."""
+    br.ref(r'button "Open mode picker')
+    snap = br.run("snapshot", "-i")
+    current = _read_picker_mode(snap)
+    if _mode_matches(current, want, alias):
+        return True, current, False
+
+    br.run("click", br.ref(r'button "Open mode picker'))
+    br.run("wait", "600")
+    # The picker button shows the model's name once a mode is picked on paid accounts ("Gemini Neon"),
+    # and the menu item carries it after the mode label ("Deeper analysis 4 Neon"): accept either.
+    item = re.search(rf'menuitemradio "(?:Selected )?{re.escape(want)}\b([^"]*)"[^\n]*?\bref=(e\d+)',
+                     br.run("snapshot", "-i"), re.I)
+    codename = item.group(1).split()[-1] if item and item.group(1).split() else None
+    if codename and codename.lower() != want.lower():
+        alias = codename
+    try:
+        if item:   # the menu item itself; "find text" can hit another element with the same words
+            br.run("click", "@" + item.group(2))
+        else:
+            br.run("find", "text", want, "click")
+    except RuntimeError:
+        br.run("press", "Escape", check=False)
+        return False, current, False
+    br.run("wait", "600")
+
+    for i in range(8):
+        snap = br.run("snapshot", "-i")
+        dlg = _visible_dialog(br)
+        is_upgrade, not_now_ref = _detect_upgrade_modal(snap, dlg)
+        if is_upgrade:
+            _dismiss_upgrade_modal(br, not_now_ref)
+            after = _read_picker_mode(br.run("snapshot", "-i", check=False))
+            return False, after or current, True
+        menu_open = bool(re.search(r"\bmenuitemradio\b", snap))
+        picked = _read_picker_mode(snap)
+        # The label updates a moment after the menu closes: keep polling until it matches.
+        if not menu_open and picked and _mode_matches(picked, want, alias):
+            return True, picked, False
+        if i < 7:
+            time.sleep(0.5)
+
+    picked = _read_picker_mode(snap)
+    return _mode_matches(picked, want, alias), picked or current, False
+
+
+def extract_limit_message(*texts: str, reply: str = "") -> str | None:
+    """Return Gemini's own limit sentence(s) from banners/toasts (`texts`) or a short `reply`, or None."""
+    if reply and len(reply) < 400 and REPLY_LIMIT.search(reply):
+        texts = (*texts, reply)
+    for raw in texts:
+        if not raw:
+            continue
+        matches: list[str] = []
+        for line in raw.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            for part in re.split(r"(?<=[.!?])\s+", line):
+                part = part.strip()
+                if part and USAGE_LIMIT.search(part):
+                    matches.append(part)
+        if matches:
+            return " ".join(matches[:2])[:240]
+    return None
+
+
+_PICKED_LABEL: str | None = None   # the picker's label right after start_chat() chose the mode
+
+
+def _warn_if_mode_switched(br: Browser, model: str) -> None:
+    """Compare against the label we saw when we picked the mode (on paid accounts that's the model's
+    name, e.g. "Gemini Neon", not the mode's), so only a real switch is reported."""
+    if not _PICKED_LABEL:
+        return
+    try:
+        current = _read_picker_mode(br.run("snapshot", "-i", check=False))
+        if current and current.lower() != _PICKED_LABEL.lower():
+            log(f"Gemini switched this chat to {current}")
+    except Exception:
+        pass
+
+
+def check_account(br: Browser, account: str) -> str:
     js = ('[...document.querySelectorAll("a[aria-label^=\\"Google Account\\"]")]'
           '.map(a=>a.getAttribute("aria-label")).join(" ")')
     shown = ""
@@ -363,16 +638,34 @@ def check_account(br: Browser, account: str) -> None:
         if shown:
             break
         time.sleep(1)
+    email_m = re.search(r"[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}", shown)
+    shown_email = email_m.group(0) if email_m else shown.strip()
     if not account:
         log(f"account: {shown.strip() or 'unknown'} (set AGY_AT_HOME_ACCOUNT to pin one)")
-        return
+        return shown_email
     if account.lower() not in shown.lower():
         raise RuntimeError(f"Opened as {shown.strip() or 'an unknown account'!r}, not {account}. "
                            f"Sign {account} in to the bridge browser (profile: {PROFILE}) or change --account.")
+    return shown_email or account
+
+
+def _find_connector_item(br: Browser, connector: str, tries: int = 4, delay: float = 0.5) -> tuple[str | None, list[str]]:
+    pat = re.compile(rf'menuitem "{re.escape(connector)}"[^\n]*?\bref=(e\d+)', re.I)   # Gemini may change the case
+    items: list[str] = []
+    for i in range(tries):
+        snap = br.run("snapshot", "-i")
+        m = pat.search(snap)
+        if m:
+            return "@" + m.group(1), items
+        items = list(dict.fromkeys(re.findall(r'menuitem "([^"]+)"', snap)))
+        if i + 1 < tries:
+            time.sleep(delay)
+    return None, items
 
 
 def start_chat(br: Browser, project: Path, qid: str, question: str, window: int, model: str | None,
-               task: bool = False, account: str = ACCOUNT) -> str:
+               task: bool = False, account: str = ACCOUNT, connector: str | None = None) -> str:
+    connector = connector or CONNECTOR
     ensure_browser()
     br.run("tab", "close", check=False)            # the previous session's tab, if any
     br.run("tab", "new", chat_url(account))
@@ -383,36 +676,121 @@ def start_chat(br: Browser, project: Path, qid: str, question: str, window: int,
     if model:
         resolved = _MODEL_ALIASES.get(model, model)
         want = MODELS[resolved]
-        br.ref(r'button "Open mode picker')          # wait for it to render
-        picker = re.search(r'button "Open mode picker, currently ([^"]+)"', br.run("snapshot", "-i"))
-        current = picker.group(1) if picker else ""
-        if current.lower() != want.lower() and not (model in _MODEL_ALIASES and current.lower() == model):
-            br.run("click", br.ref(r'button "Open mode picker'))
-            br.run("wait", "600")
-            br.run("find", "text", want, "click")
-            br.run("wait", "600")
-            picker = re.search(r'button "Open mode picker, currently ([^"]+)"', br.run("snapshot", "-i"))
-            current = picker.group(1) if picker else "?"
+        alias = model if model in _MODEL_ALIASES else None
+        ok, current, asked_upgrade = _select_mode(br, want, alias=alias)
+        if asked_upgrade:
+            raise PlanError(
+                f'This Google account can\'t use "{want}": Gemini asks to upgrade. '
+                'Use -m auto (accounts without a paid plan only get Auto), or sign in with another account.'
+            )
+        if not ok:
+            raise PlanError(
+                f'This Google account can\'t use "{want}": mode stayed on "{current or "unknown"}". '
+                'Use -m auto (accounts without a paid plan only get Auto), or sign in with another account.'
+            )
         log(f"model: {current}")
+        global _PICKED_LABEL
+        _PICKED_LABEL = current
     if task:   # Task mode (the Chat/Task switch under the prompt box)
-        br.run("click", br.ref(r'button "Task"'))
-        # The editor cycles the placeholder ("Describe task" / "Try @ for more"), so prefer the toggle state
-        br.wait_fn('[...document.querySelectorAll("button[aria-pressed=true]")].some(b => b.innerText.trim() === "Task") || '
-                   '/describe (a )?task/i.test(document.querySelector(".ql-editor")?.dataset.placeholder || "")', 15000)
-        log("mode: Task")
+        task_btn = br.try_ref(r'button "Task"', tries=2, delay=0.5)
+        if task_btn:
+            br.run("click", task_btn)
+            # The editor cycles the placeholder ("Describe task" / "Try @ for more"), so prefer the toggle state
+            br.wait_fn('[...document.querySelectorAll("button[aria-pressed=true]")].some(b => b.innerText.trim() === "Task") || '
+                       '/describe (a )?task/i.test(document.querySelector(".ql-editor")?.dataset.placeholder || "")', 15000)
+            log("mode: Task")
+        else:
+            log("this account has no Task mode; using Chat")
+    dlg = _visible_dialog(br)
+    if dlg:
+        heading = dlg.get("heading") or ""
+        body = " ".join((dlg.get("text") or "").split())[:300]
+        detail = f"{heading}: {body}" if heading and not body.startswith(heading) else (body or heading or "unknown dialog")
+        raise RuntimeError(f"A dialog is covering the Gemini page: {detail}")
     box = br.ref(r'textbox "Enter a prompt for Gemini"')
     br.run("click", box)
     br.run("press", "Control+a")
     br.run("press", "Backspace")
-    br.run("type", box, CONNECTOR_TYPED)
+    connector_typed = "@" + (connector.split()[0] if connector.split() else connector)
+    br.run("type", box, connector_typed)
     br.run("wait", "1500")
-    br.run("click", br.ref(f'menuitem "{CONNECTOR}"'))
+    conn_ref, seen_items = _find_connector_item(br, connector)
+    if not conn_ref:
+        msg = (
+            f'No connector named "{connector}" in this account\'s Gemini. '
+            'Add it with "agy-at-home setup", or set AGY_AT_HOME_CONNECTOR to the name you gave it.'
+        )
+        if seen_items:
+            msg += " Available menu items: " + ", ".join(seen_items)
+        else:
+            msg += " No menu items appeared."
+        raise ConnectorError(msg)
+    br.run("click", conn_ref)
     br.run("keyboard", "inserttext", prompt_text(project, qid, question, window))
     br.run("press", "Enter")
     # Sent once the model starts generating; the chat's own URL can take a while to appear.
     br.wait_fn('!!document.querySelector("button[aria-label*=\\"Stop\\"]") || '
                '/\\/app\\/[0-9a-f]+/.test(location.pathname)', 60000)
     return br.run("get", "url")
+
+
+def probe_account(account: str | None = None, connector: str | None = None) -> dict:
+    """Open Gemini for `account` in a new tab, inspect it, close the tab. Never sends a message.
+    Returns {"account": <email shown>, "modes": {"auto": True, "fast": bool, "deep": bool, "code": bool},
+             "task_mode": bool, "connector": bool, "url_prefix": "https://gemini.google.com/u/<n>"}"""
+    account = ACCOUNT if account is None else account
+    connector = connector or CONNECTOR
+    ensure_browser()
+    br = Browser(session="agyh-probe")
+    br.run("tab", "new", chat_url(account))
+    try:
+        br.wait_fn('!!document.querySelector(".ql-editor")', 30000)
+        shown_account = check_account(br, account)
+        url = br.run("get", "url", check=False)
+        m_prefix = re.match(r"(https://[^/]+/u/\d+)", url) or re.match(r"(https://[^/]+)", url)
+        url_prefix = m_prefix.group(1) if m_prefix else "https://gemini.google.com"
+
+        modes: dict[str, bool] = {"auto": True, "fast": False, "deep": False, "code": False}
+        if br.try_ref(r'button "Open mode picker', tries=5, delay=0.5):
+            initial = _read_picker_mode(br.run("snapshot", "-i"))
+            labels: dict[str, str] = {}
+            for key in ("fast", "deep", "code"):
+                ok, label, _ = _select_mode(br, MODELS[key])
+                modes[key] = ok
+                if ok:
+                    labels[key] = label
+            # Leave the picker as the user had it
+            back = next((k for k, lbl in labels.items() if lbl.lower() == initial.lower()), None)
+            back = back or next((k for k in MODELS if MODELS[k].lower() == initial.lower()), "auto")
+            _select_mode(br, MODELS[back])
+
+        task_mode = bool(br.try_ref(r'button "Task"', tries=2, delay=0.5))
+
+        has_connector = False
+        box = br.try_ref(r'textbox "Enter a prompt for Gemini"', tries=3, delay=0.5)
+        if box:
+            connector_typed = "@" + (connector.split()[0] if connector.split() else connector)
+            br.run("click", box)
+            br.run("press", "Control+a")
+            br.run("press", "Backspace")
+            br.run("type", box, connector_typed)
+            br.run("wait", "1500")
+            conn_ref, _ = _find_connector_item(br, connector, tries=3, delay=0.5)
+            has_connector = bool(conn_ref)
+            br.run("press", "Escape", check=False)
+            br.run("click", box, check=False)
+            br.run("press", "Control+a", check=False)
+            br.run("press", "Backspace", check=False)
+
+        return {
+            "account": shown_account,
+            "modes": modes,
+            "task_mode": task_mode,
+            "connector": has_connector,
+            "url_prefix": url_prefix,
+        }
+    finally:
+        br.run("tab", "close", check=False)
 
 
 # ---------------------------------------------------------------- main
@@ -422,8 +800,8 @@ def _main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("question", nargs="*")
     ap.add_argument("-C", "--project", default=".", help="project folder (default: current directory)")
-    ap.add_argument("--model", choices=[*MODELS, *_MODEL_ALIASES], metavar="deep|fast|auto",
-                    help="model for a new chat: deep, fast, or auto (default: whatever the UI has selected)")
+    ap.add_argument("--model", choices=[*MODELS, *_MODEL_ALIASES], metavar="deep|fast|code|auto",
+                    help="model for a new chat: deep, fast, code, or auto (default: whatever the UI has selected)")
     ap.add_argument("--new", action="store_true", help="always start a new chat")
     ap.add_argument("--inbox-only", action="store_true",
                     help="never touch the browser: queue for the open session, fail (exit 4) if there is none")
@@ -434,7 +812,13 @@ def _main(argv: list[str] | None = None) -> int:
                     help="Google account to run as (default: $AGY_AT_HOME_ACCOUNT, else the browser's default account)")
     ap.add_argument("--print-prompt", action="store_true",
                     help="don't touch the browser: print the prompt to paste into the chat yourself, then exit")
+    ap.add_argument("--probe", action="store_true",
+                    help="inspect the Gemini account (modes, Task toggle, connector) and print JSON, then exit")
     a = ap.parse_args(argv)
+
+    if a.probe:
+        print(json.dumps(probe_account(account=a.account, connector=CONNECTOR)))
+        return 0
 
     question = " ".join(a.question).strip() or sys.stdin.read().strip()
     if not question:
@@ -442,6 +826,9 @@ def _main(argv: list[str] | None = None) -> int:
     project = Path(a.project).resolve()
     if not project.is_dir():
         ap.error(f"{project} is not a folder")
+    if not a.inbox_only and not a.print_prompt:
+        check_mcp_server()
+        model_project_path(project)   # fail early if a sandboxed server can't show this folder
     d = project / STATE_FOLDER
     for sub in ("questions", "answers"):
         os.close(_dir(project, STATE_FOLDER, sub, create=True))
@@ -508,6 +895,8 @@ def _main(argv: list[str] | None = None) -> int:
         if text is not None:
             if text and len(text) == last_size:
                 log(f"{qid}: answered after {time.time() - t0:.0f}s")
+                if not a.inbox_only and a.model:
+                    _warn_if_mode_switched(br, a.model)
                 print(text)
                 return 0
             last_size = len(text)
@@ -545,6 +934,10 @@ def _main(argv: list[str] | None = None) -> int:
             if ended and read_in(project, answer_rel) is None:
                 # The turn has ended without writing the answer file.
                 reply = br.last_reply().strip()
+                banners = br.page_banners()
+                limit_msg = extract_limit_message(*banners, reply=reply)
+                if limit_msg:
+                    raise UsageLimitError(f'Gemini usage limit reached: "{limit_msg}"')
                 no_tools = bool(NO_TOOLS.search(reply[:600]))
                 if no_tools:
                     log(f"{qid}: model says it has no tools in that chat: {reply[:160]!r}")
@@ -553,7 +946,8 @@ def _main(argv: list[str] | None = None) -> int:
                     write_in(project, answer_rel, reply + "\n")
                     continue
                 if restarted and no_tools:
-                    log(f"{qid}: a new chat didn't help either; tool-call quota is probably used up. Try later.")
+                    log(f"{qid}: Gemini reports it has no tools in this chat even after a retry "
+                        "(likely causes: connector turned off for this chat, tool-call limit, or the server just restarted).")
                     return 3
                 if not restarted:
                     restarted = True
@@ -578,6 +972,9 @@ def _main(argv: list[str] | None = None) -> int:
 def main(argv: list[str] | None = None) -> int:
     try:
         return _main(argv)
+    except BridgeError as e:
+        log(f"error: {e}")
+        return e.exit_code
     except RuntimeError as e:
         log(f"error: {e}")
         return 1

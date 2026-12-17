@@ -2,16 +2,20 @@
 # Install AGY at Home (package, CLI, inbox) and optionally set up the MCP server.
 #
 #   ./install.sh
-#       Installs root-owned into /usr/local/lib/agy-at-home and /usr/local/bin (uses sudo).
+#       Installs root-owned into /usr/local/lib/agy-at-home and /usr/local/bin (uses sudo),
+#       then offers to run guided setup (`agy-at-home setup`).
 #   PREFIX=~/.local ./install.sh
 #       Installs into ~/.local/lib/agy-at-home and ~/.local/bin without sudo.
 #   ./install.sh --server <public-url> [full|<folder>] [--tunnel <cloudflared.yml>]
 #       Also runs server/install.sh with the given arguments.
+#
+# Safe to interrupt (Ctrl+C) and re-run: files are staged next to the target and swapped in place.
 set -e
 cd "$(dirname "$0")"
+REPO_DIR="$(pwd)"
 
 usage() {
-  sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 RUN_SERVER=0
@@ -68,15 +72,51 @@ else
   echo "      and cannot replace files under /usr/local that your editor and shell run."
 fi
 
-$SUDO install -d $OWN -m 755 "$LIB/agy_at_home" "$BIN"
-$SUDO rm -f "$LIB/agy_at_home"/*.py
+STAGE_PKG="$LIB/agy_at_home.new.$$"
+OLD_PKG="$LIB/agy_at_home.old.$$"
+STAGE_BIN_SUFFIX=".new.$$"
+CONF_TMP=""
+
+cleanup() {
+  if [ -n "${STAGE_PKG:-}" ] && [ -e "$STAGE_PKG" ]; then
+    $SUDO rm -rf "$STAGE_PKG" 2>/dev/null || true
+  fi
+  if [ -n "${OLD_PKG:-}" ] && [ -d "$OLD_PKG" ] && [ ! -d "$LIB/agy_at_home" ]; then
+    $SUDO mv "$OLD_PKG" "$LIB/agy_at_home" 2>/dev/null || true
+  fi
+  for b in agy-at-home agy-at-home-inbox; do
+    if [ -e "$BIN/$b$STAGE_BIN_SUFFIX" ]; then
+      $SUDO rm -f "$BIN/$b$STAGE_BIN_SUFFIX" 2>/dev/null || true
+    fi
+  done
+  if [ -n "${CONF_TMP:-}" ] && [ -e "$CONF_TMP" ]; then
+    rm -f "$CONF_TMP" 2>/dev/null || true
+  fi
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+$SUDO install -d $OWN -m 755 "$LIB" "$BIN"
+$SUDO rm -rf "$STAGE_PKG"
+$SUDO install -d $OWN -m 755 "$STAGE_PKG"
 
 for f in agy_at_home/*.py; do
-  $SUDO install $OWN -m 644 "$f" "$LIB/agy_at_home/$(basename "$f")"
+  $SUDO install $OWN -m 644 "$f" "$STAGE_PKG/$(basename "$f")"
 done
 
+if [ -d "$LIB/agy_at_home" ]; then
+  $SUDO mv "$LIB/agy_at_home" "$OLD_PKG"
+fi
+$SUDO mv "$STAGE_PKG" "$LIB/agy_at_home"
+if [ -d "$OLD_PKG" ]; then
+  $SUDO rm -rf "$OLD_PKG"
+fi
+
 for f in bin/agy-at-home bin/agy-at-home-inbox; do
-  $SUDO install $OWN -m 755 "$f" "$BIN/$(basename "$f")"
+  base="$(basename "$f")"
+  $SUDO install $OWN -m 755 "$f" "$BIN/$base$STAGE_BIN_SUFFIX"
+  $SUDO mv -f "$BIN/$base$STAGE_BIN_SUFFIX" "$BIN/$base"
 done
 
 echo "installed package in $LIB/agy_at_home"
@@ -89,20 +129,73 @@ esac
 mkdir -p "$CONF_DIR"
 chmod 700 "$CONF_DIR"
 if [ ! -e "$CONF_DIR/config" ]; then
-  install -m 600 config.example "$CONF_DIR/config"
-  echo "created $CONF_DIR/config (every line is optional; edit it if doctor says so)"
+  CONF_TMP="$CONF_DIR/.config.new.$$"
+  install -m 600 config.example "$CONF_TMP"
+  mv -f "$CONF_TMP" "$CONF_DIR/config"
+  CONF_TMP=""
+  echo "created $CONF_DIR/config (every line is optional)"
+fi
+
+SERVER_DIR="$REPO_DIR/server"
+if [ -d "$SERVER_DIR" ] && ! grep -Eq '^[[:space:]]*(export[[:space:]]+)?AGY_AT_HOME_SERVER_DIR=' "$CONF_DIR/config" 2>/dev/null; then
+  CONF_TMP="$CONF_DIR/.config.new.$$"
+  (
+    umask 077
+    cat "$CONF_DIR/config" > "$CONF_TMP"
+    printf '\nAGY_AT_HOME_SERVER_DIR=%s\n' "$SERVER_DIR" >> "$CONF_TMP"
+  )
+  chmod 600 "$CONF_TMP"
+  mv -f "$CONF_TMP" "$CONF_DIR/config"
+  CONF_TMP=""
 fi
 
 if [ "$RUN_SERVER" -eq 1 ]; then
   echo
   ./server/install.sh "$@"
+  echo
+  if [ -x "$BIN/agy-at-home" ]; then
+    "$BIN/agy-at-home" doctor || true
+  fi
+  echo
+  echo "Register with an ACP client:  $BIN/agy-at-home config"
+  exit 0
+fi
+
+SETUP_COMPLETE=0
+if [ -f "$CONF_DIR/setup.json" ]; then
+  if "$PY" - "$CONF_DIR/setup.json" <<'PYEOF'
+import json, sys
+try:
+    data = json.load(open(sys.argv[1]))
+    done = set(data.get("done") or [])
+    ok = bool(data.get("completed")) or "live_test" in done
+except Exception:
+    ok = False
+sys.exit(0 if ok else 1)
+PYEOF
+  then
+    SETUP_COMPLETE=1
+  fi
 fi
 
 echo
-if [ -x "$BIN/agy-at-home" ]; then
-  "$BIN/agy-at-home" doctor || true
+if [ "$SETUP_COMPLETE" -eq 1 ]; then
+  if [ -x "$BIN/agy-at-home" ]; then
+    "$BIN/agy-at-home" doctor || true
+  fi
+  echo
+  echo "Register with an ACP client:  $BIN/agy-at-home config"
+elif [ -t 0 ] && [ -t 1 ] && [ -x "$BIN/agy-at-home" ]; then
+  printf 'Run guided setup now? [Y/n] '
+  if read -r ans; then
+    case "$ans" in
+      ""|y|Y|yes|YES|Yes)
+        trap - EXIT INT TERM
+        exec "$BIN/agy-at-home" setup
+        ;;
+    esac
+  fi
+  echo "Next: agy-at-home setup"
 else
-  echo "note: $BIN/agy-at-home was not found; skipping doctor."
+  echo "Next: agy-at-home setup"
 fi
-echo
-echo "Register with an ACP client:  $BIN/agy-at-home config"

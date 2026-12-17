@@ -12,10 +12,11 @@ import sys
 import uuid
 from pathlib import Path
 
-from agy_at_home import VERSION, acp, config, doctor, runner
+from agy_at_home import VERSION, acp, config, doctor, runner, setup
 
 USAGE = f"""agy-at-home {VERSION}: run the Gemini web app as an ACP agent or from the terminal.
 
+  agy-at-home setup [options]                 guided, resumable setup from fresh install to working connector
   agy-at-home ask [options] [QUESTION...]     ask a question about a folder (answer on stdout)
   agy-at-home acp                             speak ACP over stdin/stdout (default on non-tty stdin)
   agy-at-home doctor [--live]                 check every part of the setup
@@ -89,8 +90,8 @@ class TerminalSink(runner.Sink):
 def _cmd_ask(argv: list[str]) -> int:
     p = argparse.ArgumentParser(prog="agy-at-home ask", description="Ask a question about a folder.")
     p.add_argument("-C", dest="cwd", default=".", help="project folder (default: current directory)")
-    p.add_argument("-m", "--model", choices=("deep", "fast", "auto"), default=None,
-                   help="model to use (default: deep, or the continued session's model)")
+    p.add_argument("-m", "--model", choices=config.VALID_MODELS, default=None,
+                   help=f"model to use (default: {config.DEFAULT_MODEL}, or the continued session's model)")
     p.add_argument("-c", "--continue", dest="cont", action="store_true",
                    help="continue the last ask session for this folder")
     p.add_argument("--chat", action="store_true", help="turn off Task mode")
@@ -142,7 +143,7 @@ def _cmd_ask(argv: list[str]) -> int:
             session = runner.Session.load(prev_sid, cwd)
     if session is None:
         sid = "agyh-" + uuid.uuid4().hex[:12]
-        session = runner.Session(id=sid, cwd=cwd, model=args.model or "deep", started=False)
+        session = runner.Session(id=sid, cwd=cwd, model=args.model or config.DEFAULT_MODEL, started=False)
     elif args.model is not None:
         session.model = args.model
 
@@ -286,6 +287,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     cmd, rest = args[0], args[1:]
+    if cmd == "setup":
+        return setup.main(rest)
     if cmd == "ask":
         return _cmd_ask(rest)
     if cmd in ("acp", "--acp"):

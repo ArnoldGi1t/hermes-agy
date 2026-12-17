@@ -104,6 +104,7 @@ def _agent_setting(name: str) -> str:
 # the browser profile with its Google cookies) and ~/.cache/agy-at-home (sessions and logs the agent
 # writes outside the sandbox) can live outside HERE.
 HIDDEN = [str(HERE), str(STATE_DIR), AGENT_CONFIG, AGENT_CACHE, os.path.join(HOME, ".cloudflared"),
+          os.path.join(CONFIG_HOME, "ngrok"), os.path.join(HOME, ".ngrok2"),   # tunnel credentials
           f"/run/user/{UID}", "/run/docker.sock", "/var/lib/lxd/unix.socket", "/var/snap/lxd/common/lxd/unix.socket"]
 HIDDEN += [p for p in (_agent_setting("AGY_AT_HOME_BROWSER_PROFILE"), _agent_setting("AGY_AT_HOME_CACHE")) if p]
 # Extra protected paths, colon-separated (for example your tunnel credentials or a password store).

@@ -9,6 +9,10 @@ import textwrap
 import unittest
 from pathlib import Path
 
+# Never pick up this machine's own MCP server (a sandboxed one changes the paths the model sees).
+os.environ["AGY_AT_HOME_SERVER_UNIT"] = "agyh-test-no-such-unit"
+os.environ["AGY_AT_HOME_SERVER_ENV"] = "/nonexistent/agy-at-home-test/server.env"
+
 CLI = Path(__file__).resolve().parent.parent / "bin" / "agy-at-home"
 
 FAKE_BRIDGE = textwrap.dedent("""\
@@ -145,7 +149,35 @@ class CLITest(unittest.TestCase):
     def test_version(self):
         r = self.run_cli("--version")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(r.stdout.strip(), "agy-at-home 0.3.0")
+        self.assertEqual(r.stdout.strip(), "agy-at-home 0.4.0")
+
+    def test_ask_honours_default_model_from_config_and_env(self):
+        conf = self.tmp / "model-config"
+        conf.write_text("AGY_AT_HOME_MODEL=auto\n")
+        env = dict(self.env, AGY_AT_HOME_CONFIG=str(conf))
+        env.pop("AGY_AT_HOME_MODEL", None)
+        r = subprocess.run(
+            [str(CLI), "ask", "-C", str(self.proj), "hello"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=60,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("--model auto", r.stderr)
+
+        # Explicit -m code overrides AGY_AT_HOME_MODEL
+        r2 = subprocess.run(
+            [str(CLI), "ask", "-C", str(self.proj), "-m", "code", "hello"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=60,
+        )
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        self.assertIn("--model code", r2.stderr)
 
 
 if __name__ == "__main__":

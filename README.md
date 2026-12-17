@@ -19,26 +19,27 @@
 - Follow-ups open a new chat by default and list the session's earlier question and answer files (`.agy-at-home/questions/qN.md` and `.agy-at-home/answers/qN.md`). To keep one chat open for follow-ups instead, set `AGY_AT_HOME_WINDOW` to a number of minutes.
 - The server writes every tool call to `<STATE_DIR>/activity.jsonl`. The runner tails that log and streams file reads, searches, commands and edits to your terminal or ACP client.
 - Session state is saved under `~/.cache/agy-at-home/sessions/`, so follow-ups keep working if an ACP client restarts the agent process between turns.
-- Models: `deep` ("Deeper analysis", the default), `fast` ("Everyday help") and `auto` (the web app's "Auto" mode).
+- Models: `deep` ("Deeper analysis", the default), `code` ("Code & complex work"), `fast` ("Everyday help") and `auto` (the web app's "Auto" mode).
 
 ## Quick start
 
-For a fresh machine, follow the [setup guide](docs/setup.md). It covers packages, a public HTTPS URL, the browser profile, Google sign-in and troubleshooting.
-
-If you already have a public HTTPS URL pointing at `127.0.0.1:8791` and a signed-in browser profile:
-
 ```bash
 git clone https://github.com/Wizhill05/agy-at-home.git && cd agy-at-home
-./install.sh                              # installs root-owned into /usr/local (uses sudo)
-./install.sh --server https://mcp.yourdomain.com
-agy-at-home doctor                        # checks server, public URL, browser, inbox, clients
+./install.sh          # installs into /usr/local (uses sudo), then launches guided setup
+```
+
+`./install.sh` offers to start **`agy-at-home setup`**, which walks you through requirements, a public HTTPS URL (Tailscale Funnel recommended), the MCP server, Google sign-in, adding the Gemini connector with live confirmation, and an end-to-end test. Both `./install.sh` and `agy-at-home setup` can be interrupted with Ctrl+C and re-run to resume where they stopped.
+
+Once setup completes:
+
+```bash
 agy-at-home ask "why does the build fail?"
 agy-at-home config t3                     # prints the T3 Code provider entry (or: config zed)
 ```
 
-`PREFIX=~/.local ./install.sh` installs without sudo into `~/.local/lib/agy-at-home` and `~/.local/bin`. Root-owned is the default because in full mode the model has no sudo and cannot replace files under `/usr/local`.
+`PREFIX=~/.local ./install.sh` installs without sudo into `~/.local/lib/agy-at-home` and `~/.local/bin`. Root-owned is the default because in full mode the model has no sudo and cannot replace files under `/usr/local`. For scripted/manual setup details, see [docs/setup.md](docs/setup.md).
 
-Requirements: Linux with systemd, Python 3.10+ for the agent/CLI (standard library only), `uv` (Python 3.12+) and `bubblewrap` for the server, Node.js 18+ for `agent-browser`, a Chromium-based browser, and a Google account with custom connectors in the Gemini web app.
+Requirements: Linux with systemd, Python 3.10+ for the agent/CLI (standard library only), `uv` (Python 3.12+) and `bubblewrap` for the server, Node.js 18+ for `agent-browser`, a Chromium-based browser, and a personal Google account (18+, US, Gemini Apps History on, English) with custom connectors in the Gemini web app. Without a paid Google AI plan, only `auto` mode is available (no Task mode); setup configures `AGY_AT_HOME_MODEL=auto` automatically.
 
 ## CLI usage
 
@@ -62,7 +63,7 @@ agy-at-home ask -q "list the exported functions in api.py"
 Flags for `agy-at-home ask`:
 
 - `-C DIR`: project folder to work in (default: current directory).
-- `-m deep|fast|auto`: model choice (default: `deep`).
+- `-m deep|code|fast|auto`: model choice (default: `AGY_AT_HOME_MODEL`, or `deep`).
 - `-c`: continue the last `ask` session for that folder.
 - `--chat`: turn off Task mode (Task mode is on by default).
 - `--window MIN`: keep one chat open for `MIN` minutes (default: `0`).
@@ -81,10 +82,15 @@ Exit codes:
 | `2` | Usage error |
 | `3` | Model had no tools after a retry (usually connector or quota) |
 | `4` | `--inbox-only` found no open session (bridge) |
+| `5` | Model not available on this Google account's plan |
+| `6` | Connector missing from Gemini's `@` menu |
+| `7` | Usage limit reached |
+| `8` | MCP server or public tunnel is down |
 | `130` | Interrupted with Ctrl-C (run cancelled and tab closed) |
 
 Other subcommands:
 
+- `agy-at-home setup [--status|--from STEP|--restart|--yes]`: guided, resumable setup from fresh install to working connector.
 - `agy-at-home acp`: run the ACP agent over stdio (also runs when invoked with no arguments and a non-tty stdin).
 - `agy-at-home doctor [--live]`: check every piece of the setup; `--live` sends a one-word test question end to end.
 - `agy-at-home config [t3|zed|all]`: print client config snippets with your install path filled in.
@@ -123,6 +129,7 @@ Settings live in `~/.config/agy-at-home/config` as `KEY=VALUE` lines, or in the 
 | `AGY_AT_HOME_SERVER_DIR` | Unit's `WorkingDirectory` | Path to the `server/` folder |
 | `AGY_AT_HOME_SERVER_ENV` | Unit's `EnvironmentFile` or `~/.config/agy-at-home/server.env` | Server environment file |
 | `AGY_AT_HOME_ACTIVITY` | `<server STATE_DIR>/activity.jsonl` | Server activity log |
+| `AGY_AT_HOME_MODEL` | `deep` | Default model for `ask` and `acp` (`deep`, `code`, `fast`, or `auto`) |
 | `AGY_AT_HOME_TIMEOUT` | `3600` | Seconds to wait for an answer |
 | `AGY_AT_HOME_WINDOW` | `0` | Minutes to keep one chat open for follow-ups (`0` closes after each turn) |
 | `AGY_AT_HOME_ACCOUNT` | Browser default | Expected Google account email |

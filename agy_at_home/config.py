@@ -52,6 +52,9 @@ AGENT_LOG = CACHE_DIR / "agent.log"
 
 TIMEOUT = os.environ.get("AGY_AT_HOME_TIMEOUT", "3600")
 WINDOW = os.environ.get("AGY_AT_HOME_WINDOW", "0")
+VALID_MODELS = ("deep", "fast", "auto", "code")
+_raw_model = os.environ.get("AGY_AT_HOME_MODEL", "deep").strip().lower()
+DEFAULT_MODEL = _raw_model if _raw_model in VALID_MODELS else "deep"
 CDP_PORT = os.environ.get("AGY_AT_HOME_CDP_PORT", "9226")
 AGENT_BROWSER = shlex.split(os.environ.get("AGY_AT_HOME_AGENT_BROWSER", "agent-browser"))
 
@@ -95,11 +98,78 @@ def append_private(path: Path, text: str) -> None:
         os.close(fd)
 
 
+def set_config_value(key: str, value: str, path: Path | None = None, update_env: bool = True) -> Path:
+    """Atomically set KEY=VALUE in the user config file, preserving comments and other entries."""
+    target = Path(path).expanduser() if path is not None else CONFIG
+    try:
+        existing = target.read_text()
+    except OSError:
+        existing = ""
+    lines = existing.splitlines()
+    pattern = re.compile(rf"^\s*(?:export\s+)?{re.escape(key)}\s*=")
+    replaced = False
+    new_lines: list[str] = []
+    for line in lines:
+        if not replaced and pattern.match(line):
+            new_lines.append(f"{key}={value}")
+            replaced = True
+        else:
+            new_lines.append(line)
+    if not replaced:
+        new_lines.append(f"{key}={value}")
+    write_private(target, "\n".join(new_lines) + "\n")
+    if update_env:
+        os.environ[key] = value
+        if key == "AGY_AT_HOME_MODEL" and value in VALID_MODELS:
+            global DEFAULT_MODEL
+            DEFAULT_MODEL = value
+    return target
+
+
 def debug(msg: str) -> None:
     try:
         append_private(AGENT_LOG, f"{time.strftime('%F %T')} [{os.getpid()}] {msg}\n")
     except OSError:
         pass
+
+
+SANDBOX_PATH = "/workspace"   # where a sandboxed server shows its folder to the model (server.py)
+_SANDBOX_ROOT: list = []
+
+
+def sandbox_root() -> str | None:
+    """The host folder a sandboxed server exposes as /workspace, or None for a full-access server."""
+    if not _SANDBOX_ROOT:
+        env = server_install().get("env", {})
+        ws = env.get("WORKSPACE")
+        _SANDBOX_ROOT.append(None if env.get("ACCESS") == "full" or not ws
+                             else os.path.realpath(os.path.expanduser(ws)))
+    return _SANDBOX_ROOT[0]
+
+
+def to_model_path(host: str) -> str | None:
+    """How the model sees a host path: unchanged in full mode, /workspace/... in a sandbox, None if hidden."""
+    root = sandbox_root()
+    if root is None:
+        return host
+    host = os.path.realpath(host)
+    if host == root:
+        return SANDBOX_PATH
+    if host.startswith(root + "/"):
+        return SANDBOX_PATH + host[len(root):]
+    return None
+
+
+def to_host_path(path: str) -> str:
+    """The host path for a path the model used (/workspace/... or relative in a sandbox)."""
+    root = sandbox_root()
+    if root is None:
+        return path
+    if path == SANDBOX_PATH or path.startswith(SANDBOX_PATH + "/"):
+        return root + path[len(SANDBOX_PATH):]
+    if not path.startswith("/"):
+        return os.path.join(root, path)
+    return path
 
 
 def server_install() -> dict:
@@ -110,10 +180,11 @@ def server_install() -> dict:
     """
     unit = os.environ.get("AGY_AT_HOME_SERVER_UNIT", "agy-at-home-server")
     info: dict = {"unit": unit, "unit_found": False, "dir": None, "env_file": None}
+    unit_env: dict[str, str] = {}
     try:
         r = subprocess.run(
             ["systemctl", "--user", "show", unit, "-p", "LoadState",
-             "-p", "WorkingDirectory", "-p", "EnvironmentFiles"],
+             "-p", "WorkingDirectory", "-p", "EnvironmentFiles", "-p", "Environment"],
             capture_output=True, text=True, timeout=5,
         )
         props = dict(line.split("=", 1) for line in r.stdout.splitlines() if "=" in line)
@@ -122,6 +193,11 @@ def server_install() -> dict:
             info["dir"] = props.get("WorkingDirectory") or None
             if props.get("EnvironmentFiles"):
                 info["env_file"] = props["EnvironmentFiles"].split()[0].lstrip("-")
+            # Settings written into the unit itself (Environment=), as older installs did
+            for item in shlex.split(props.get("Environment", "")):
+                key, sep, value = item.partition("=")
+                if sep:
+                    unit_env[key] = value
     except (OSError, subprocess.SubprocessError):
         pass
     if os.environ.get("AGY_AT_HOME_SERVER_DIR"):
@@ -130,7 +206,7 @@ def server_install() -> dict:
         info["env_file"] = os.path.expanduser(os.environ["AGY_AT_HOME_SERVER_ENV"])
     conf = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
     info["env_file"] = info["env_file"] or str(conf / "agy-at-home/server.env")
-    info["env"] = read_env_file(Path(info["env_file"]))
+    info["env"] = {**unit_env, **read_env_file(Path(info["env_file"]))}   # systemd: the file wins
     return info
 
 
