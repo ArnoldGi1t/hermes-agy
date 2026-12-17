@@ -118,9 +118,10 @@ def set_config_value(key: str, value: str, path: Path | None = None, update_env:
     replaced = False
     new_lines: list[str] = []
     for line in lines:
-        if not replaced and pattern.match(line):
-            new_lines.append(f"{key}={value}")
-            replaced = True
+        if pattern.match(line):
+            if not replaced:   # first occurrence is replaced; later duplicates (which would win) are dropped
+                new_lines.append(f"{key}={value}")
+                replaced = True
         else:
             new_lines.append(line)
     if not replaced:

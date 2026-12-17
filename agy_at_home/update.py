@@ -9,6 +9,7 @@ import argparse
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -338,15 +339,21 @@ def check_clone_clean(clone_dir: Path) -> str | None:
     if sym.returncode == 0:
         branch = sym.stdout.strip()
         if branch != "main":
-            local_commits = _count_local_commits(clone_dir)
-            if local_commits > 0:
-                return (
-                    f"Refusing to update: {clone_dir} is on branch '{branch}' with {local_commits} "
-                    f"local commit(s).\n"
-                    f"Push or merge your branch, or switch back to main first:\n"
-                    f"  git -C {qdir} log --oneline -n {min(local_commits, 10)}\n"
-                    f"  git -C {qdir} checkout main"
-                )
+            # Never move someone off their own branch, even one with no commits of its own yet.
+            return (
+                f"Refusing to update: {clone_dir} is on branch '{branch}', not main.\n"
+                f"Switch back to main first (your branch is kept), then re-run `agy-at-home update`:\n"
+                f"  git -C {qdir} checkout main"
+            )
+        local_commits = _count_local_commits(clone_dir)
+        if local_commits > 0:
+            return (
+                f"Refusing to update: main in {clone_dir} has {local_commits} commit(s) that are not on "
+                f"GitHub.\n"
+                f"Move them to a branch first, then re-run `agy-at-home update`:\n"
+                f"  git -C {qdir} log --oneline -n {min(local_commits, 10)}\n"
+                f"  git -C {qdir} branch my-local-changes && git -C {qdir} reset --keep origin/main"
+            )
     else:
         # Detached HEAD: allow if it points at a v* release tag or has no local-only commits.
         tags = _run_git(["tag", "--points-at", "HEAD"], cwd=clone_dir, timeout=10)
@@ -436,8 +443,10 @@ def _reinstall(clone_dir: Path, prefix: str | None, *, agent: bool) -> int:
         if agent and not system.can_sudo_noninteractive():
             qdir = _shell_single_quote(str(clone_dir))
             print("AGY-AT-HOME UPDATE: NEEDS SUDO")
+            unit = shlex.quote(_server_unit())
             print("Tell the user: run this command in your own terminal:")
-            print(f"cd {qdir} && ./install.sh --yes")
+            # try-restart only restarts the server if it is running, so the new code is live.
+            print(f"cd {qdir} && ./install.sh --yes && systemctl --user try-restart {unit}")
             print("Then run again: agy-at-home update --agent")
             return EXIT_NEEDS_SUDO
         if agent:
@@ -459,6 +468,14 @@ def _reinstall(clone_dir: Path, prefix: str | None, *, agent: bool) -> int:
     return EXIT_OK
 
 
+def _server_unit(info: dict | None = None) -> str:
+    """The server's systemd unit: AGY_AT_HOME_SERVER_UNIT if set, else agy-at-home-server.service."""
+    if info is None:
+        info = config.server_install()
+    unit = str(info.get("unit") or system.SERVER_UNIT)
+    return unit if unit.endswith(".service") else unit + ".service"
+
+
 def _restart_server_if_active(
     *,
     health_timeout: float = HEALTH_TIMEOUT_SECONDS,
@@ -468,27 +485,28 @@ def _restart_server_if_active(
 
     Returns (restarted, ok).
     """
-    if not shutil.which("systemctl") or not setup._unit_active(system.SERVER_UNIT):
+    info = config.server_install()
+    unit = _server_unit(info)
+    if not shutil.which("systemctl") or not setup._unit_active(unit):
         return False, True
 
-    print(f"Restarting {system.SERVER_UNIT}...")
+    print(f"Restarting {unit}...")
     try:
         r = subprocess.run(
-            ["systemctl", "--user", "restart", system.SERVER_UNIT],
+            ["systemctl", "--user", "restart", unit],
             capture_output=True,
             text=True,
             timeout=30,
         )
     except (OSError, subprocess.SubprocessError) as e:
-        print(f"FAIL: could not restart {system.SERVER_UNIT}: {e}", file=sys.stderr)
+        print(f"FAIL: could not restart {unit}: {e}", file=sys.stderr)
         return True, False
 
     if r.returncode != 0:
         err = (r.stderr or r.stdout).strip()
-        print(f"FAIL: systemctl --user restart {system.SERVER_UNIT} failed: {err}", file=sys.stderr)
+        print(f"FAIL: systemctl --user restart {unit} failed: {err}", file=sys.stderr)
         return True, False
 
-    info = config.server_install()
     raw_port = info.get("env", {}).get("PORT", str(system.DEFAULT_PORT))
     try:
         port = int(str(raw_port).strip())
@@ -634,7 +652,7 @@ def run_update(
                 err = (co.stderr or co.stdout).strip()
                 print(f"error: git checkout main failed: {err}", file=sys.stderr)
                 return EXIT_ERROR
-        pull = _run_git(["pull", "--ff-only"], cwd=clone_dir, timeout=GIT_TIMEOUT)
+        pull = _run_git(["merge", "--ff-only", "refs/remotes/origin/main"], cwd=clone_dir, timeout=GIT_TIMEOUT)
         if pull.returncode != 0:
             err = (pull.stderr or pull.stdout).strip()
             print(f"error: git pull --ff-only failed: {err}", file=sys.stderr)
@@ -644,10 +662,22 @@ def run_update(
         if not _ref_exists(clone_dir, f"refs/tags/{target_tag}"):
             print(f"error: release tag {target_tag} not found on origin", file=sys.stderr)
             return EXIT_ERROR
-        co = _run_git(["checkout", "--detach", target_tag], cwd=clone_dir, timeout=30)
+        # On main and the tag is ahead of it: fast-forward main to the tag, so the clone stays on main
+        # and a later `git pull` still works. Otherwise check out the tag itself (detached).
+        sym_now = _run_git(["symbolic-ref", "--quiet", "--short", "HEAD"], cwd=clone_dir, timeout=10)
+        on_main = sym_now.returncode == 0 and sym_now.stdout.strip() == "main"
+        ff_ok = on_main and _run_git(
+            ["merge-base", "--is-ancestor", "HEAD", f"refs/tags/{target_tag}"], cwd=clone_dir, timeout=10
+        ).returncode == 0
+        if ff_ok:
+            co = _run_git(["merge", "--ff-only", f"refs/tags/{target_tag}"], cwd=clone_dir, timeout=30)
+            what = f"git merge --ff-only {target_tag}"
+        else:
+            co = _run_git(["checkout", "--detach", target_tag], cwd=clone_dir, timeout=30)
+            what = f"git checkout --detach {target_tag}"
         if co.returncode != 0:
             err = (co.stderr or co.stdout).strip()
-            print(f"error: git checkout --detach {target_tag} failed: {err}", file=sys.stderr)
+            print(f"error: {what} failed: {err}", file=sys.stderr)
             return EXIT_ERROR
 
     new_sha_r = _run_git(["rev-parse", "HEAD"], cwd=clone_dir, timeout=10)

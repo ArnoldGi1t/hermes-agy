@@ -403,10 +403,30 @@ agy-at-home logs setup
 ### `update`
 
 ```bash
-agy-at-home update [--check]
+agy-at-home update [--check] [--to vX.Y.Z | --main] [-f|--force] [-y|--yes] [--agent]
 ```
 
-Updates AGY at Home to the latest release, or checks whether a newer release is available (`--check`).
+Updates the clone AGY at Home was installed from to the latest release (or `--to vX.Y.Z`, or the latest `main` with `--main`), reinstalls with the same prefix, refreshes the agent skill, and restarts the server if it is running. It refuses to touch a clone with uncommitted changes, a branch other than `main`, or commits that are not on GitHub, and prints the git commands to fix that. Full details: [update.md](update.md).
+
+| Option | Meaning |
+|--------|---------|
+| `--check` | only compare the installed version with the latest release |
+| `--to vX.Y.Z` | install that release |
+| `--main` | install the latest commit on `main` |
+| `-f`, `--force` | reinstall even when already on the target |
+| `-y`, `--yes` | don't ask "Update X -> Y? [Y/n]" |
+| `--agent` | for coding agents: implies `--yes`, never asks for a sudo password (also `AGY_AT_HOME_AGENT=1`) |
+
+**Examples:**
+
+```bash
+agy-at-home update --check
+agy-at-home update
+agy-at-home update --to v0.7.0
+agy-at-home update --agent
+```
+
+**Exit codes:** `0` updated or already up to date, `1` update available (`--check` only), `2` bad usage or no terminal without `--yes`/`--agent`, `10` needs sudo in agent mode (the user runs the printed command, then the agent runs `update --agent` again), `12` error.
 
 ---
 

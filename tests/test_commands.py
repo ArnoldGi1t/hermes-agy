@@ -397,8 +397,39 @@ class TunnelConfigLogsCompletionVersionTest(unittest.TestCase):
 
             rc_up, out_up, _ = _run_main(["tunnel", "up"])
             self.assertEqual(rc_up, 0)
-            mock_up.assert_called_once()
+            mock_up.assert_not_called()   # already Running: nothing to do
             self.assertIn("Tailscale is Running", out_up)
+
+    def test_tunnel_up_never_asks_for_sudo_without_terminal(self) -> None:
+        denied = subprocess.CompletedProcess(["tailscale", "up"], 1, stdout="", stderr="access denied")
+        with (
+            mock.patch.object(setup, "_tailscale_raw_status", return_value=("Stopped", "")),
+            mock.patch.object(system, "current_user", return_value="alice"),
+            mock.patch.object(system, "run_sudo") as m_sudo,
+            mock.patch.object(commands.sys.stdin, "isatty", return_value=False),
+            mock.patch.object(commands.subprocess, "run", return_value=denied),
+            redirect_stderr(io.StringIO()) as err,
+            redirect_stdout(io.StringIO()),
+        ):
+            rc = commands._tailscale_up("/usr/bin/tailscale", "https://box.tail.ts.net")
+        self.assertEqual(rc, 1)
+        m_sudo.assert_not_called()
+        self.assertIn("sudo tailscale set --operator=alice", err.getvalue())
+
+    def test_tunnel_up_needs_login_without_terminal_does_not_block(self) -> None:
+        with (
+            mock.patch.object(setup, "_tailscale_raw_status", return_value=("NeedsLogin", "")),
+            mock.patch.object(setup, "_tailscale_auth_url", return_value="https://login.tailscale.com/a/xyz"),
+            mock.patch.object(commands.sys.stdin, "isatty", return_value=False),
+            mock.patch.object(commands.subprocess, "run") as m_run,
+            mock.patch.object(system, "run_streamed") as m_stream,
+            redirect_stderr(io.StringIO()) as err,
+        ):
+            rc = commands._tailscale_up("/usr/bin/tailscale", "")
+        self.assertEqual(rc, 1)
+        m_run.assert_not_called()
+        m_stream.assert_not_called()
+        self.assertIn("https://login.tailscale.com/a/xyz", err.getvalue())
 
     def test_tunnel_up_cloudflare_restarts_unit(self) -> None:
         fake_srv = {"unit": "agy-at-home-server", "env": {"PUBLIC_URL": "https://mcp.example.com"}}

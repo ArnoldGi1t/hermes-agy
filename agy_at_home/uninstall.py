@@ -223,7 +223,7 @@ SKILL_MARK = "agy-at-home skill: installed by"
 
 def _skill_file() -> Path | None:
     """~/.agents/skills/agy-at-home/SKILL.md, only if install.sh wrote it (marker line, no symlink)."""
-    skills_dir = Path(os.environ.get("AGY_AT_HOME_SKILLS_DIR") or (Path.home() / ".agents" / "skills"))
+    skills_dir = Path(os.environ.get("AGY_AT_HOME_SKILLS_DIR") or (Path.home() / ".agents" / "skills")).expanduser()
     folder = skills_dir / "agy-at-home"
     f = folder / "SKILL.md"
     if folder.is_symlink() or f.is_symlink() or not f.is_file():

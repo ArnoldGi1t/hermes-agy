@@ -261,3 +261,16 @@ class ConfigCLITest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SetConfigDuplicatesTest(unittest.TestCase):
+    def test_set_drops_later_duplicates(self):
+        import tempfile
+        from pathlib import Path
+        from agy_at_home import config as cfg
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "config"
+            p.write_text("# c\nAGY_AT_HOME_MODEL=deep\nOTHER=1\nexport AGY_AT_HOME_MODEL=fast\n")
+            cfg.set_config_value("AGY_AT_HOME_MODEL", "auto", path=p, update_env=False)
+            self.assertEqual(p.read_text(), "# c\nAGY_AT_HOME_MODEL=auto\nOTHER=1\n")
+            self.assertEqual(cfg.read_env_file(p)["AGY_AT_HOME_MODEL"], "auto")

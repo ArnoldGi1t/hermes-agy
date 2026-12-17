@@ -399,8 +399,15 @@ def _stop_bridge_browser() -> int:
             os.kill(pid, signal.SIGKILL)
         except OSError:
             pass
-    print(f"Stopped bridge browser (port {port}).")
-    return 0
+    # Wait for the port and profile lock to be free, so `browser restart` can start a new one.
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline:
+        if not _find_bridge_browser_pids(profile, port) and not _cdp_info(port)[0]:
+            print(f"Stopped bridge browser (port {port}).")
+            return 0
+        time.sleep(0.2)
+    print(f"The bridge browser on port {port} did not exit; close it yourself.", file=sys.stderr)
+    return 1
 
 
 def cmd_browser(argv: list[str]) -> int:
@@ -704,6 +711,47 @@ def cmd_connector(argv: list[str]) -> int:
 # ---------------------------------------------------------------- tunnel
 
 
+def _tailscale_up(ts: str, public_url: str) -> int:
+    """Bring Tailscale up without ever asking for a sudo password.
+
+    In a terminal, `tailscale up` may print a login link and wait for the login (that's fine: the user
+    is there). Without one (an agent), it never waits for a login: it prints the link and returns 1."""
+    backend, dns = setup._tailscale_raw_status(ts)
+    if backend == "Running" and dns:
+        print(f"Tailscale is Running ({dns}).")
+        return 0
+    interactive = sys.stdin.isatty() and os.environ.get("AGY_AT_HOME_AGENT", "") != "1"
+    me = system.current_user()
+    if backend == "NeedsLogin" and not interactive:
+        url = setup._tailscale_auth_url(ts)
+        print("Tailscale needs a login. Tell the user: run `tailscale up` in your own terminal"
+              + (f" or open {url}" if url else "") + " and sign in.", file=sys.stderr)
+        return 1
+    if interactive:
+        rc, out = system.run_streamed([ts, "up"])
+    else:
+        try:
+            r = subprocess.run([ts, "up", "--timeout=30s"], capture_output=True, text=True,
+                               stdin=subprocess.DEVNULL, timeout=40)
+            rc, out = r.returncode, (r.stdout or "") + (r.stderr or "")
+        except subprocess.TimeoutExpired:
+            rc, out = 1, "timed out"
+    if rc != 0:
+        if "access denied" in out.lower():
+            print("Tailscale refused: this user may not manage it. Tell the user to run in their own terminal:\n"
+                  f"  sudo tailscale set --operator={shlex.quote(me)}\n"
+                  "then run `agy-at-home tunnel up` again.", file=sys.stderr)
+        else:
+            print(f"agy-at-home tunnel up: tailscale up failed (exit {rc}): {out.strip()[-500:]}", file=sys.stderr)
+        return 1
+    backend, dns = setup._poll_tailscale_running(ts)
+    if backend == "Running":
+        print(f"Tailscale is Running ({dns or public_url}).")
+        return 0
+    print(f"Tailscale state: {backend or 'unknown'}", file=sys.stderr)
+    return 1
+
+
 def cmd_tunnel(argv: list[str]) -> int:
     sub = argv[0] if argv else "status"
     rest = argv[1:] if argv else []
@@ -757,16 +805,7 @@ def cmd_tunnel(argv: list[str]) -> int:
                     file=sys.stderr,
                 )
                 return 1
-            try:
-                backend, dns = setup.ensure_tailscale_running(ts, use_sudo=False, check_daemon=False)
-            except Exception as e:
-                print(f"agy-at-home tunnel up: {e}", file=sys.stderr)
-                return 1
-            if backend == "Running":
-                print(f"Tailscale is Running ({dns or info['public_url']}).")
-                return 0
-            print(f"Tailscale state: {backend or 'unknown'}", file=sys.stderr)
-            return 1
+            return _tailscale_up(ts, info["public_url"])
         if t_type == "cloudflare":
             unit = info["tunnel_unit"] or _tunnel_unit_name(config.server_install()["unit"])
             subprocess.run(["systemctl", "--user", "reset-failed", unit], capture_output=True)
@@ -887,7 +926,7 @@ def cmd_config(argv: list[str]) -> int:
             print("agy-at-home config edit: no editor found (set $EDITOR)", file=sys.stderr)
             return 1
         config.private_dir(config.CONFIG.parent)
-        return subprocess.run([*shlex.split(editor), str(config.CONFIG)]).returncode
+        return _run_foreground([*shlex.split(editor), str(config.CONFIG)])
 
     # sub == "list"
     if rest:
@@ -960,6 +999,19 @@ def cmd_server(argv: list[str]) -> int:
 # ---------------------------------------------------------------- logs
 
 
+def _run_foreground(cmd: list[str]) -> int:
+    """Run a program attached to the terminal (an editor, `journalctl -f`, `tail -f`).
+    Ctrl-C ends it quietly (exit 130); a missing program is a one-line error (exit 1)."""
+    try:
+        return subprocess.run(cmd).returncode
+    except KeyboardInterrupt:
+        print()
+        return 130
+    except OSError as e:
+        print(f"agy-at-home: could not run {cmd[0]}: {e.strerror or e}", file=sys.stderr)
+        return 1
+
+
 def cmd_logs(argv: list[str]) -> int:
     p = argparse.ArgumentParser(prog="agy-at-home logs", add_help=False)
     p.add_argument("target", nargs="?", default="server", choices=("server", "browser", "setup"))
@@ -982,7 +1034,7 @@ def cmd_logs(argv: list[str]) -> int:
             cmd.append("-f")
         else:
             cmd.append("--no-pager")
-        return subprocess.run(cmd).returncode
+        return _run_foreground(cmd)
 
     if args.target == "browser":
         from agy_at_home import bridge
@@ -992,7 +1044,7 @@ def cmd_logs(argv: list[str]) -> int:
             print(f"No browser log found at {log_path}", file=sys.stderr)
             return 1
         if args.follow:
-            return subprocess.run(["tail", "-n", str(args.lines), "-f", str(log_path)]).returncode
+            return _run_foreground(["tail", "-n", str(args.lines), "-f", str(log_path)])
         for line in _tail_lines(log_path, args.lines):
             print(line)
         return 0
@@ -1007,7 +1059,7 @@ def cmd_logs(argv: list[str]) -> int:
         print(f"No setup tunnel logs found in {config.CACHE_DIR}", file=sys.stderr)
         return 1
     if args.follow:
-        return subprocess.run(["tail", "-n", str(args.lines), "-f", *[str(x) for x in existing]]).returncode
+        return _run_foreground(["tail", "-n", str(args.lines), "-f", *[str(x) for x in existing]])
     for i, path in enumerate(existing):
         if len(existing) > 1:
             if i:
@@ -1027,7 +1079,7 @@ _COMPLETION_SUBCOMMANDS: dict[str, tuple[str, ...]] = {
     "doctor": ("--live",),
     "ask": ("-C", "-m", "--model", "-c", "--continue", "--chat", "--window", "--timeout", "--account", "-q", "--quiet"),
     "acp": (),
-    "bridge": ("-C", "--model", "--task", "--new", "--window", "--timeout", "--account", "--probe", "--print-prompt"),
+    "bridge": ("-C", "--model", "--task", "--new", "--window", "--timeout", "--account", "--probe", "--print-prompt", "--inbox-only"),
     "config": ("t3", "zed", "all", "set", "get", "unset", "list", "path", "edit"),
     "browser": ("show", "list", "use", "reset", "open", "restart", "stop"),
     "account": ("show", "use", "reset"),
@@ -1035,11 +1087,11 @@ _COMPLETION_SUBCOMMANDS: dict[str, tuple[str, ...]] = {
     "connector": ("show", "name"),
     "server": ("status", "start", "stop", "restart", "logs", "passphrase"),
     "tunnel": ("status", "up", "url"),
-    "logs": ("server", "browser", "setup", "-n", "-f"),
-    "update": ("--check",),
+    "logs": ("server", "browser", "setup", "-n", "--lines", "-f", "--follow"),
+    "update": ("--check", "--to", "--main", "--force", "--yes", "--agent"),
     "completion": ("bash", "zsh", "fish"),
     "version": ("--check",),
-    "uninstall": ("--yes", "--keep-config"),
+    "uninstall": ("--yes", "-y", "--keep-config"),
     "help": (),
 }
 

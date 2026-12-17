@@ -188,6 +188,16 @@ class TestDirtyCloneRefused(unittest.TestCase):
             self.assertIn("my-feature", msg)
             self.assertIn("checkout main", msg)
 
+    def test_clean_feature_branch_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "agy-at-home"
+            _init_git_repo(repo)
+            subprocess.run(["git", "-C", str(repo), "checkout", "-b", "fresh-branch"], check=True, capture_output=True)
+            msg = update.check_clone_clean(repo)
+            self.assertIsNotNone(msg)
+            assert msg is not None
+            self.assertIn("fresh-branch", msg)
+
     def test_clean_main_and_detached_release_tag_allowed(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp) / "agy-at-home"
@@ -244,6 +254,7 @@ class TestAgentModeAndSudo(unittest.TestCase):
             out = io.StringIO()
             with (
                 mock.patch.object(update.system, "can_sudo_noninteractive", return_value=False),
+                mock.patch.object(update.config, "server_install", return_value={"unit": "agy-at-home-server.service", "env": {}}),
                 mock.patch.object(update.subprocess, "run") as m_run,
                 redirect_stdout(out),
             ):
@@ -252,7 +263,7 @@ class TestAgentModeAndSudo(unittest.TestCase):
             self.assertEqual(rc, 10)
             m_run.assert_not_called()
             text = out.getvalue()
-            expected_cmd = f"cd '{clone}' && ./install.sh --yes"
+            expected_cmd = f"cd '{clone}' && ./install.sh --yes && systemctl --user try-restart agy-at-home-server.service"
             self.assertIn(expected_cmd, text)
             self.assertIn("NEEDS SUDO", text)
 
@@ -279,6 +290,7 @@ class TestServerRestart(unittest.TestCase):
         with (
             mock.patch.object(update.shutil, "which", return_value="/usr/bin/systemctl"),
             mock.patch.object(update.setup, "_unit_active", return_value=False),
+            mock.patch.object(update.config, "server_install", return_value={"unit": "agy-at-home-server.service", "env": {}}),
             mock.patch.object(update.subprocess, "run") as m_run,
         ):
             restarted, ok = update._restart_server_if_active()
@@ -423,6 +435,37 @@ class TestCliAndFlow(unittest.TestCase):
             self.assertIn("bump to 0.7.0", text)
             self.assertIn("Updated to 0.7.0", text)
             self.assertIn("agy-at-home doctor", text)
+            # The clone stays on main (fast-forwarded to the tag), so `git pull` keeps working.
+            branch = subprocess.run(["git", "-C", str(clone), "symbolic-ref", "--short", "HEAD"],
+                                    capture_output=True, text=True)
+            self.assertEqual(branch.stdout.strip(), "main")
+            head = subprocess.run(["git", "-C", str(clone), "rev-parse", "HEAD"], capture_output=True, text=True)
+            tag = subprocess.run(["git", "-C", str(clone), "rev-parse", "v0.7.0^{commit}"], capture_output=True, text=True)
+            self.assertEqual(head.stdout.strip(), tag.stdout.strip())
+
+    def test_unpushed_commit_on_main_refused(self) -> None:
+        env = {
+            **os.environ,
+            "GIT_AUTHOR_NAME": "Test User",
+            "GIT_AUTHOR_EMAIL": "test@example.com",
+            "GIT_COMMITTER_NAME": "Test User",
+            "GIT_COMMITTER_EMAIL": "test@example.com",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bare, clone = root / "remote.git", root / "clone"
+            subprocess.run(["git", "init", "--bare", "-b", "main", str(bare)], check=True, capture_output=True, env=env)
+            subprocess.run(["git", "clone", str(bare), str(clone)], check=True, capture_output=True, env=env)
+            (clone / "README.md").write_text("x\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(clone), "add", "."], check=True, capture_output=True, env=env)
+            subprocess.run(["git", "-C", str(clone), "commit", "-m", "first"], check=True, capture_output=True, env=env)
+            subprocess.run(["git", "-C", str(clone), "push", "-u", "origin", "main"], check=True, capture_output=True, env=env)
+            (clone / "README.md").write_text("mine\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(clone), "commit", "-am", "unpushed"], check=True, capture_output=True, env=env)
+            msg = update.check_clone_clean(clone)
+            self.assertIsNotNone(msg)
+            assert msg is not None
+            self.assertIn("not on GitHub", msg)
 
 
 if __name__ == "__main__":

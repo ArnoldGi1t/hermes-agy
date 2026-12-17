@@ -80,7 +80,7 @@ agy-at-home ask -q -c "follow-up question"      # continue the last session in t
 | Tunnel | `agy-at-home tunnel status`, `agy-at-home tunnel up` |
 | Full check | `agy-at-home doctor` (add `--live` for an end-to-end test question) |
 | Update | `agy-at-home update --check`, then `agy-at-home update --agent` (exit 10 means the same as in setup) |
-| Uninstall | Only when the user asks: `agy-at-home uninstall --yes` |
+| Uninstall | Only when the user asks. It can need sudo, so ask the user to run `agy-at-home uninstall` in their own terminal. |
 
 ## Rules
 
