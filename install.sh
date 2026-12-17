@@ -4,6 +4,9 @@
 #   ./install.sh
 #       Installs root-owned into /usr/local/lib/agy-at-home and /usr/local/bin (uses sudo),
 #       then offers to run guided setup (`agy-at-home setup`).
+#   ./install.sh --yes    (or AGY_AT_HOME_YES=1 ./install.sh)
+#       Non-interactive install: skips "Run setup now? [Y/n]" and does not start interactive setup.
+#       With no TTY and no passwordless sudo, prints one command for the user and exits 10.
 #   PREFIX=~/.local ./install.sh
 #       Installs into ~/.local/lib/agy-at-home and ~/.local/bin without sudo.
 #   ./install.sh --server <public-url> [full|<folder>] [--tunnel <cloudflared.yml>]
@@ -15,15 +18,20 @@ cd "$(dirname "$0")"
 REPO_DIR="$(pwd)"
 
 usage() {
-  sed -n '2,12p' "./$(basename "$0")" | sed 's/^# \{0,1\}//'
+  sed -n '2,15p' "./$(basename "$0")" | sed 's/^# \{0,1\}//'
 }
 
 RUN_SERVER=0
-if [ "$#" -gt 0 ]; then
+YES="${AGY_AT_HOME_YES:-0}"
+while [ "$#" -gt 0 ]; do
   case "$1" in
     -h|--help)
       usage
       exit 0
+      ;;
+    -y|--yes)
+      YES=1
+      shift
       ;;
     --server)
       RUN_SERVER=1
@@ -33,6 +41,7 @@ if [ "$#" -gt 0 ]; then
         usage >&2
         exit 1
       fi
+      break
       ;;
     *)
       echo "error: unknown argument: $1" >&2
@@ -40,7 +49,7 @@ if [ "$#" -gt 0 ]; then
       exit 1
       ;;
   esac
-fi
+done
 
 if [ "$(id -u)" -eq 0 ]; then
   if [ -n "${SUDO_USER:-}" ]; then
@@ -71,7 +80,19 @@ CONF_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/agy-at-home"
 SUDO=""
 OWN=""
 if [ "$USE_SUDO" -eq 1 ]; then
-  SUDO="sudo"
+  if [ ! -t 0 ]; then
+    if command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
+      SUDO="sudo -n"
+    else
+      echo "AGY-AT-HOME INSTALL: NEEDS SUDO"
+      echo "Tell the user: run this command in your own terminal:"
+      echo "cd $REPO_DIR && ./install.sh --yes"
+      echo "Then continue with: agy-at-home setup --agent"
+      exit 10
+    fi
+  else
+    SUDO="sudo"
+  fi
   OWN="-o root -g root"
 else
   echo "note: installing without sudo into $PREFIX."
@@ -192,6 +213,8 @@ if [ "$SETUP_COMPLETE" -eq 1 ]; then
   fi
   echo
   echo "Register with an ACP client:  $BIN/agy-at-home config"
+elif [ "$YES" = "1" ]; then
+  echo "Next: agy-at-home setup --agent"
 elif [ -t 0 ] && [ -t 1 ] && [ -x "$BIN/agy-at-home" ]; then
   printf 'Run setup now? [Y/n] '
   if read -r ans; then

@@ -1150,3 +1150,473 @@ class SmallFixesTest(unittest.TestCase):
             r = setup._curl_run(["curl", "-fsSL", "https://example.invalid", "-o", "/dev/null"])
         self.assertEqual(r.returncode, 127)
         run.assert_not_called()
+
+
+class TailscaleAndAgentModeTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="agy-ts-agent-test-"))
+        self.home = self.tmp / "home"
+        self.xdg_config = self.home / ".config"
+        self.xdg_state = self.home / ".local" / "state"
+        self.xdg_cache = self.home / ".cache"
+        self.state_dir = self.xdg_state / "agy-at-home"
+        self.config_dir = self.xdg_config / "agy-at-home"
+        self.cache_dir = self.xdg_cache / "agy-at-home"
+        self.state_dir.mkdir(parents=True)
+        self.config_dir.mkdir(parents=True)
+        self.cache_dir.mkdir(parents=True)
+        self.state_path = self.config_dir / "setup.json"
+        self.config_path = self.config_dir / "config"
+        self.env_patch = mock.patch.dict(
+            os.environ,
+            {
+                "HOME": str(self.home),
+                "XDG_CONFIG_HOME": str(self.xdg_config),
+                "XDG_STATE_HOME": str(self.xdg_state),
+                "XDG_CACHE_HOME": str(self.xdg_cache),
+                "AGY_AT_HOME_CONFIG": str(self.config_path),
+                "AGY_AT_HOME_CACHE": str(self.cache_dir),
+                "AGY_AT_HOME_CONNECTOR": "",
+                "AGY_AT_HOME_ACCOUNT": "",
+                "AGY_AT_HOME_AGENT": "",
+                "NO_COLOR": "1",
+            },
+            clear=False,
+        )
+        self.env_patch.start()
+        self.addCleanup(self.env_patch.stop)
+
+    # --- Part 1: Tailscale bug fixes ---
+
+    def test_tailscale_starting_to_running_after_up(self):
+        state = {"version": 1, "done": [], "answers": {"port": 8791}, "completed": False}
+        ctx = setup.SetupContext(state=state, state_path=self.state_path, config_path=self.config_path)
+        serve_json = json.dumps({
+            "TCP": {"443": {"HTTPS": True}},
+            "Web": {"box.tail.ts.net:443": {"Handlers": {"/": {"Proxy": "http://127.0.0.1:8791"}}}},
+            "AllowFunnel": {"box.tail.ts.net:443": True},
+        })
+        statuses = iter([
+            ("Stopped", ""),
+            ("Starting", ""),
+            ("Starting", ""),
+            ("Running", "box.tail.ts.net"),
+        ])
+        streamed = []
+        with mock.patch.object(setup, "TAILSCALE_UP_POLL", 0.001), \
+             mock.patch.object(setup, "TAILSCALE_UP_TIMEOUT", 2.0), \
+             mock.patch.object(system, "current_user", return_value="alice"), \
+             mock.patch("shutil.which", side_effect=lambda x: f"/usr/bin/{x}" if x in ("tailscale", "systemctl") else None), \
+             mock.patch.object(setup, "_tailscaled_active", return_value=True), \
+             mock.patch.object(setup, "_tailscale_operator", return_value="alice"), \
+             mock.patch.object(setup, "_tailscale_raw_status", side_effect=lambda _ts: next(statuses)), \
+             mock.patch.object(system, "run_streamed", side_effect=lambda cmd, **kw: (streamed.append(cmd), (0, ""))[1]), \
+             mock.patch.object(system, "tailscale_serve_status", return_value=serve_json), \
+             redirect_stdout(io.StringIO()):
+            url = setup._setup_tailscale(ctx, 8791)
+
+        self.assertEqual(url, "https://box.tail.ts.net")
+        self.assertEqual(streamed, [["/usr/bin/tailscale", "up"]])
+
+    def test_tailscale_stopped_on_resume_fails_check_and_reruns_up(self):
+        state = {
+            "version": 1,
+            "done": ["access_url"],
+            "answers": {
+                "access_mode": "full",
+                "tunnel_type": "tailscale",
+                "public_url": "https://box.tail.ts.net",
+                "port": 8791,
+                "funnel_https_port": 443,
+            },
+            "completed": False,
+        }
+        setup.save_state(state, self.state_path)
+        ctx = setup.SetupContext(state=state, state_path=self.state_path, config_path=self.config_path)
+
+        # Stopped -> check_access_url must fail
+        with mock.patch("shutil.which", return_value="/usr/bin/tailscale"), \
+             mock.patch.object(setup, "_tailscale_raw_status", return_value=("Stopped", "box.tail.ts.net")):
+            ok, msg = setup.check_access_url(ctx)
+        self.assertFalse(ok)
+        self.assertIn("Stopped", msg)
+
+        # Running, but Funnel mapping missing -> check_access_url must fail
+        empty_serve = json.dumps({"TCP": {}, "Web": {}, "AllowFunnel": {}})
+        with mock.patch("shutil.which", return_value="/usr/bin/tailscale"), \
+             mock.patch.object(setup, "_tailscale_raw_status", return_value=("Running", "box.tail.ts.net")), \
+             mock.patch.object(system, "tailscale_serve_status", return_value=empty_serve):
+            ok_missing, msg_missing = setup.check_access_url(ctx)
+        self.assertFalse(ok_missing)
+        self.assertIn("Funnel", msg_missing)
+
+        # Running, serve status unreadable ("can't tell") -> passes because Tailscale is Running
+        with mock.patch("shutil.which", return_value="/usr/bin/tailscale"), \
+             mock.patch.object(setup, "_tailscale_raw_status", return_value=("Running", "box.tail.ts.net")), \
+             mock.patch.object(system, "tailscale_serve_status", return_value=""):
+            ok_cant_tell, _ = setup.check_access_url(ctx)
+        self.assertTrue(ok_cant_tell)
+
+        # Full resumed run_setup with Stopped -> reruns access_url and calls `tailscale up`
+        serve_json = json.dumps({
+            "TCP": {"443": {"HTTPS": True}},
+            "Web": {"box.tail.ts.net:443": {"Handlers": {"/": {"Proxy": "http://127.0.0.1:8791"}}}},
+            "AllowFunnel": {"box.tail.ts.net:443": True},
+        })
+        statuses = iter([
+            ("Stopped", "box.tail.ts.net"),   # check_access_url
+            ("Stopped", "box.tail.ts.net"),   # ensure_tailscale_running initial
+            ("Running", "box.tail.ts.net"),   # poll after tailscale up
+        ])
+        streamed = []
+        only_access = [setup.Step("access_url", "Access & public URL", setup.check_access_url, setup.run_access_url)]
+        with mock.patch.object(setup, "STEPS", only_access), \
+             mock.patch.object(setup, "TAILSCALE_UP_POLL", 0.001), \
+             mock.patch.object(system, "pick_port", return_value=system.PortChoice(8791, False, "", False)), \
+             mock.patch.object(system, "current_user", return_value="alice"), \
+             mock.patch("shutil.which", side_effect=lambda x: f"/usr/bin/{x}" if x in ("tailscale", "systemctl") else None), \
+             mock.patch.object(setup, "_tailscaled_active", return_value=True), \
+             mock.patch.object(setup, "_tailscale_operator", return_value="alice"), \
+             mock.patch.object(setup, "_tailscale_raw_status", side_effect=lambda _ts: next(statuses)), \
+             mock.patch.object(system, "run_streamed", side_effect=lambda cmd, **kw: (streamed.append(cmd), (0, ""))[1]), \
+             mock.patch.object(system, "tailscale_serve_status", return_value=serve_json), \
+             redirect_stdout(io.StringIO()):
+            rc = setup.run_setup(state_path=self.state_path, config_path=self.config_path, yes=True, is_tty=True)
+        self.assertEqual(rc, 0)
+        self.assertEqual(streamed, [["/usr/bin/tailscale", "up"]])
+
+    def test_tailscale_needs_login_shows_auth_url(self):
+        state = {"version": 1, "done": [], "answers": {"port": 8791}, "completed": False}
+        ctx = setup.SetupContext(state=state, state_path=self.state_path, config_path=self.config_path)
+        auth_url = "https://login.tailscale.com/a/abc123def"
+        buf = io.StringIO()
+        with mock.patch.object(setup, "TAILSCALE_UP_POLL", 0.001), \
+             mock.patch.object(setup, "TAILSCALE_UP_TIMEOUT", 0.01), \
+             mock.patch.object(system, "current_user", return_value="alice"), \
+             mock.patch.object(setup, "_tailscaled_active", return_value=True), \
+             mock.patch.object(setup, "_tailscale_raw_status", return_value=("NeedsLogin", "")), \
+             mock.patch.object(setup, "_tailscale_auth_url", return_value=auth_url), \
+             mock.patch.object(system, "run_streamed", return_value=(0, "")) as streamed, \
+             redirect_stdout(buf):
+            with self.assertRaises(RuntimeError) as cm:
+                setup.ensure_tailscale_running("/usr/bin/tailscale", ctx=ctx)
+
+        # Interactive: `tailscale up` runs (it shows the link and waits for the login itself).
+        streamed.assert_called_once_with(["/usr/bin/tailscale", "up"])
+        self.assertIn(auth_url, buf.getvalue())
+        self.assertIn(auth_url, str(cm.exception))
+
+    def test_tailscale_needs_login_interactive_runs_up_and_continues(self):
+        state = {"version": 1, "done": [], "answers": {"port": 8791}, "completed": False}
+        ctx = setup.SetupContext(state=state, state_path=self.state_path, config_path=self.config_path)
+        statuses = iter([("NeedsLogin", ""), ("Running", "box.tail.ts.net")])
+        with mock.patch.object(setup, "TAILSCALE_UP_POLL", 0.001), \
+             mock.patch.object(system, "current_user", return_value="alice"), \
+             mock.patch.object(setup, "_tailscaled_active", return_value=True), \
+             mock.patch.object(setup, "_tailscale_raw_status", side_effect=lambda ts: next(statuses)), \
+             mock.patch.object(system, "run_streamed", return_value=(0, "")) as streamed, \
+             redirect_stdout(io.StringIO()):
+            backend, dns = setup.ensure_tailscale_running("/usr/bin/tailscale", ctx=ctx)
+        streamed.assert_called_once_with(["/usr/bin/tailscale", "up"])
+        self.assertEqual((backend, dns), ("Running", "box.tail.ts.net"))
+
+    def test_server_public_health_retries_after_bringing_tailscale_up(self):
+        server_dir = self.tmp / "server"
+        server_dir.mkdir()
+        (server_dir / "install.sh").write_text("#!/bin/sh\nexit 0\n")
+        state = {
+            "version": 1,
+            "done": [],
+            "answers": {
+                "server_dir": str(server_dir),
+                "port": 8791,
+                "access_mode": "full",
+                "tunnel_type": "tailscale",
+                "public_url": "https://box.tail.ts.net",
+            },
+            "completed": False,
+        }
+        ctx = setup.SetupContext(
+            state=state,
+            state_path=self.state_path,
+            config_path=self.config_path,
+            poll_interval=0.01,
+            health_timeout=2.0,
+        )
+        health_calls = [
+            (True, 200, "ok"),          # local health
+            (False, 0, "timeout"),      # first public health fails
+            (True, 200, "ok"),          # retry public health passes
+        ]
+        ensure_calls = []
+
+        def fake_ensure(ts, **kw):
+            ensure_calls.append(ts)
+            return ("Running", "box.tail.ts.net")
+
+        with mock.patch.object(system, "pick_port", return_value=system.PortChoice(8791, False, "", False)), \
+             mock.patch.object(system, "current_user", return_value="alice"), \
+             mock.patch.object(system, "run_streamed", return_value=(0, "service: active\n")), \
+             mock.patch.object(setup, "_unit_active", return_value=True), \
+             mock.patch.object(setup, "_wait_health", side_effect=health_calls), \
+             mock.patch.object(setup, "_tailscale_raw_status", return_value=("Stopped", "box.tail.ts.net")), \
+             mock.patch.object(setup, "ensure_tailscale_running", side_effect=fake_ensure), \
+             mock.patch("shutil.which", side_effect=lambda x: "/usr/bin/tailscale" if x == "tailscale" else None), \
+             redirect_stdout(io.StringIO()):
+            setup.run_server(ctx)
+
+        # Called once before public health check, and once again to recover on failure
+        self.assertEqual(len(ensure_calls), 2)
+
+    def test_doctor_reports_tailscale_backend_state_and_fix(self):
+        from agy_at_home import doctor as doc_mod
+
+        r = doc_mod.Report()
+        stopped_json = json.dumps({"BackendState": "Stopped", "Self": {"DNSName": "box.tail.ts.net."}})
+        buf = io.StringIO()
+        with mock.patch("shutil.which", return_value="/usr/bin/tailscale"), \
+             mock.patch("subprocess.run", return_value=mock.Mock(returncode=0, stdout=stopped_json, stderr="")), \
+             redirect_stdout(buf):
+            doc_mod._check_tailscale_tunnel(r, "https://box.tail.ts.net")
+
+        out = buf.getvalue()
+        self.assertEqual(r.fails, 1)
+        self.assertIn("Stopped", out)
+        self.assertIn("tailscale up", out)
+        self.assertIn("agy-at-home setup", out)
+
+        r2 = doc_mod.Report()
+        running_json = json.dumps({"BackendState": "Running", "Self": {"DNSName": "box.tail.ts.net."}})
+        buf2 = io.StringIO()
+        with mock.patch("shutil.which", return_value="/usr/bin/tailscale"), \
+             mock.patch("subprocess.run", return_value=mock.Mock(returncode=0, stdout=running_json, stderr="")), \
+             redirect_stdout(buf2):
+            doc_mod._check_tailscale_tunnel(r2, "https://box.tail.ts.net")
+        self.assertEqual(r2.fails, 0)
+        self.assertIn("Running", buf2.getvalue())
+
+    # --- Part 2: Agent mode & --status --json ---
+
+    def test_agent_mode_never_calls_input_and_exits_10_on_sudo_n_failure(self):
+        def boom(_prompt=""):
+            raise AssertionError("input() must never be called in agent mode")
+
+        missing_pkgs = [
+            ("python", True, "python 3.12", True, ""),
+            ("systemd", True, "systemd user session active", True, ""),
+            ("node", True, "node v22", False, ""),
+            ("agent-browser", True, "agent-browser 1.0", False, ""),
+            ("uv", True, "uv 0.5", False, ""),
+            ("bubblewrap", False, "bwrap not found", False, ""),
+            ("browser", True, "browser (/usr/bin/google-chrome)", False, ""),
+        ]
+        buf = io.StringIO()
+        with mock.patch.dict(os.environ, {"AGY_AT_HOME_AGENT": "1"}, clear=False), \
+             mock.patch.object(setup, "_collect_requirements", return_value=missing_pkgs), \
+             mock.patch.object(setup, "_detect_pkg_manager", return_value="apt"), \
+             mock.patch.object(setup.doctor, "_browser_binary", return_value="/usr/bin/google-chrome"), \
+             mock.patch.object(system, "can_sudo_noninteractive", return_value=False), \
+             mock.patch("shutil.which", side_effect=lambda x: "/usr/bin/curl" if x == "curl" else None), \
+             redirect_stdout(buf):
+            rc = setup.run_setup(
+                state_path=self.state_path,
+                config_path=self.config_path,
+                input_fn=boom,
+                is_tty=False,
+            )
+
+        out = buf.getvalue()
+        self.assertEqual(rc, 10)
+        self.assertIn("AGY-AT-HOME SETUP: NEEDS SUDO", out)
+        self.assertIn("sudo apt-get update && sudo apt-get install -y bubblewrap", out)
+        self.assertIn("agy-at-home setup --agent", out)
+
+    def test_agent_mode_exits_11_with_tailscale_auth_url(self):
+        auth_url = "https://login.tailscale.com/a/agent999"
+        all_ok = [
+            ("python", True, "python 3.12", True, ""),
+            ("systemd", True, "systemd user session active", True, ""),
+            ("node", True, "node v22", False, ""),
+            ("agent-browser", True, "agent-browser 1.0", False, ""),
+            ("uv", True, "uv 0.5", False, ""),
+            ("bubblewrap", True, "bwrap", False, ""),
+            ("browser", True, "browser (/usr/bin/google-chrome)", False, ""),
+        ]
+        buf = io.StringIO()
+        with mock.patch.object(setup, "_collect_requirements", return_value=all_ok), \
+             mock.patch.object(setup.doctor, "_browser_binary", return_value="/usr/bin/google-chrome"), \
+             mock.patch.object(system, "pick_port", return_value=system.PortChoice(8791, False, "", False)), \
+             mock.patch.object(system, "current_user", return_value="alice"), \
+             mock.patch("shutil.which", side_effect=lambda x: f"/usr/bin/{x}" if x in ("tailscale", "systemctl") else None), \
+             mock.patch.object(setup, "_tailscaled_active", return_value=True), \
+             mock.patch.object(setup, "_tailscale_operator", return_value="alice"), \
+             mock.patch.object(setup, "_tailscale_raw_status", return_value=("NeedsLogin", "")), \
+             mock.patch.object(setup, "_tailscale_auth_url", return_value=auth_url), \
+             redirect_stdout(buf):
+            rc = setup.run_setup(
+                agent=True,
+                state_path=self.state_path,
+                config_path=self.config_path,
+                input_fn=lambda _p="": (_ for _ in ()).throw(AssertionError("input called")),
+                is_tty=False,
+            )
+
+        out = buf.getvalue()
+        self.assertEqual(rc, 11)
+        self.assertIn("AGY-AT-HOME SETUP: WAITING FOR YOU", out)
+        self.assertIn("Step 2/7 access_url: sign in to Tailscale", out)
+        self.assertIn(f"Tell the user: open {auth_url} and sign in.", out)
+        self.assertIn("Then run again: agy-at-home setup --agent", out)
+
+    def test_agent_mode_connector_hides_passphrase_and_rerun_continues(self):
+        secret = "super-secret-passphrase-98765"
+        (self.state_dir / "passphrase").write_text(secret + "\n")
+        oauth_file = self.state_dir / "oauth.json"
+        oauth_file.write_text(json.dumps({"clients": {}, "access": {}, "refresh": {}}))
+
+        state = {
+            "version": 1,
+            "done": ["requirements", "access_url", "server", "sign_in", "plan"],
+            "answers": {
+                "access_mode": "full",
+                "tunnel_type": "custom",
+                "public_url": "https://mcp.example.com",
+                "account": "alice@gmail.com",
+                "model": "deep",
+                "connector": "AGY at Home",
+                "probe": {"url_prefix": "https://gemini.google.com/u/0", "modes": {"deep": True}},
+            },
+            "completed": False,
+        }
+        setup.save_state(state, self.state_path)
+        config.set_config_value("AGY_AT_HOME_ACCOUNT", "alice@gmail.com", path=self.config_path)
+
+        fake_bridge = types.ModuleType("agy_at_home.bridge")
+        fake_bridge.probe_account = mock.Mock(return_value={
+            "account": "alice@gmail.com",
+            "modes": {"deep": True, "auto": True},
+            "task_mode": True,
+            "connector": True,
+            "url_prefix": "https://gemini.google.com/u/0",
+        })
+
+        all_ok_reqs = [
+            ("python", True, "python 3.12", True, ""),
+            ("systemd", True, "systemd user session active", True, ""),
+            ("node", True, "node v22", False, ""),
+            ("agent-browser", True, "agent-browser 1.0", False, ""),
+            ("uv", True, "uv 0.5", False, ""),
+            ("bubblewrap", True, "bwrap", False, ""),
+            ("browser", True, "browser (/usr/bin/google-chrome)", False, ""),
+        ]
+
+        # Run 1: stops at connector with exit 11, NEVER prints passphrase
+        buf1 = io.StringIO()
+        with mock.patch.dict("sys.modules", {"agy_at_home.bridge": fake_bridge}), \
+             mock.patch.object(agy_at_home, "bridge", fake_bridge, create=True), \
+             mock.patch.object(config, "server_state_dir", return_value=self.state_dir), \
+             mock.patch.object(setup, "_collect_requirements", return_value=all_ok_reqs), \
+             mock.patch.object(setup, "_unit_active", return_value=True), \
+             mock.patch.object(setup.doctor, "_get", return_value=(200, "ok")), \
+             mock.patch.object(setup, "_open_url_in_bridge_browser", return_value=True), \
+             mock.patch.object(setup, "_copy_to_clipboard", return_value=True), \
+             redirect_stdout(buf1):
+            rc1 = setup.run_setup(
+                agent=True,
+                state_path=self.state_path,
+                config_path=self.config_path,
+                input_fn=lambda _p="": (_ for _ in ()).throw(AssertionError("input called")),
+                is_tty=False,
+            )
+
+        out1 = buf1.getvalue()
+        self.assertEqual(rc1, 11)
+        self.assertNotIn(secret, out1)
+        self.assertIn("agy-at-home server passphrase", out1)
+        self.assertIn("https://mcp.example.com/mcp", out1)
+        self.assertIn("AGY at Home", out1)
+        self.assertIn("AGY-AT-HOME SETUP: WAITING FOR YOU", out1)
+
+        # User completes OAuth in browser -> new client appears in oauth.json
+        oauth_file.write_text(json.dumps({
+            "clients": {"c1": {"client_id": "c1"}},
+            "access": {"a1": {}},
+            "refresh": {"r1": {"client_id": "c1"}},
+        }))
+
+        # Run 2: verifies connector, runs live_test, finishes with exit 0
+        buf2 = io.StringIO()
+        with mock.patch.dict("sys.modules", {"agy_at_home.bridge": fake_bridge}), \
+             mock.patch.object(agy_at_home, "bridge", fake_bridge, create=True), \
+             mock.patch.object(config, "server_state_dir", return_value=self.state_dir), \
+             mock.patch.object(setup, "_collect_requirements", return_value=all_ok_reqs), \
+             mock.patch.object(setup, "_unit_active", return_value=True), \
+             mock.patch.object(setup.doctor, "_get", return_value=(200, "ok")), \
+             mock.patch.object(setup.doctor, "live_test", return_value=None), \
+             redirect_stdout(buf2):
+            rc2 = setup.run_setup(
+                agent=True,
+                state_path=self.state_path,
+                config_path=self.config_path,
+                input_fn=lambda _p="": (_ for _ in ()).throw(AssertionError("input called")),
+                is_tty=False,
+            )
+
+        out2 = buf2.getvalue()
+        self.assertEqual(rc2, 0)
+        self.assertNotIn(secret, out2)
+        self.assertIn("AGY-AT-HOME SETUP: DONE", out2)
+        self.assertTrue(setup.load_state(self.state_path)["completed"])
+
+    def test_status_json_shape_and_help_exit_codes(self):
+        state = {
+            "version": 1,
+            "done": ["requirements"],
+            "answers": {"access_mode": "full"},
+            "completed": False,
+        }
+        setup.save_state(state, self.state_path)
+        all_ok_reqs = [
+            ("python", True, "python 3.12", True, ""),
+            ("systemd", True, "systemd user session active", True, ""),
+            ("node", True, "node v22", False, ""),
+            ("agent-browser", True, "agent-browser 1.0", False, ""),
+            ("uv", True, "uv 0.5", False, ""),
+            ("bubblewrap", True, "bwrap", False, ""),
+            ("browser", True, "browser (/usr/bin/google-chrome)", False, ""),
+        ]
+        buf = io.StringIO()
+        with mock.patch.object(setup, "_collect_requirements", return_value=all_ok_reqs), \
+             mock.patch.object(setup, "_unit_active", return_value=False), \
+             mock.patch.object(config, "server_state_dir", return_value=self.state_dir), \
+             mock.patch.object(system, "can_sudo_noninteractive", return_value=False), \
+             redirect_stdout(buf):
+            rc = setup.run_setup(
+                status_only=True,
+                status_json=True,
+                state_path=self.state_path,
+                config_path=self.config_path,
+                is_tty=False,
+            )
+
+        self.assertEqual(rc, 0)
+        data = json.loads(buf.getvalue())
+        self.assertEqual(data["version"], agy_at_home.VERSION)
+        self.assertFalse(data["completed"])
+        self.assertEqual(data["next_step"], "access_url")
+        self.assertTrue(data["needs_human"])
+        self.assertEqual(len(data["steps"]), 7)
+        self.assertTrue(data["steps"][0]["done"])
+        self.assertEqual(data["steps"][0]["name"], "requirements")
+        self.assertFalse(data["steps"][1]["done"])
+        self.assertIn("message", data["steps"][1])
+        self.assertIn("needs_human", data["steps"][1])
+
+        # Verify --help documents exit codes
+        help_buf = io.StringIO()
+        with redirect_stdout(help_buf):
+            h_rc = setup.main(["--help"])
+        self.assertEqual(h_rc, 0)
+        help_txt = help_buf.getvalue()
+        for code in ("10", "11", "12"):
+            self.assertIn(code, help_txt)

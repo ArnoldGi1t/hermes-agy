@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -85,6 +86,52 @@ class _LiveSink(runner.Sink):
     async def failed(self, code: int, hint: str, stderr_tail: list[str], partial: str) -> None:
         self.fail_code = code
         self.fail_hint = hint
+
+
+def _is_tailscale_tunnel(url: str) -> bool:
+    if url:
+        try:
+            host = (urllib.parse.urlsplit(url).hostname or "").rstrip(".").lower()
+        except ValueError:
+            host = ""
+        if host.endswith(".ts.net"):
+            return True
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    base = Path(xdg).expanduser() if xdg else Path.home() / ".config"
+    setup_json = base / "agy-at-home" / "setup.json"
+    try:
+        data = json.loads(setup_json.read_text())
+        if isinstance(data, dict) and (data.get("answers") or {}).get("tunnel_type") == "tailscale":
+            return True
+    except (OSError, ValueError):
+        pass
+    return False
+
+
+def _check_tailscale_tunnel(r: Report, url: str) -> None:
+    if not _is_tailscale_tunnel(url):
+        return
+    ts = shutil.which("tailscale")
+    if not ts:
+        r.line("fail", "Tailscale is not installed", "rerun: agy-at-home setup")
+        return
+    backend = ""
+    try:
+        res = subprocess.run([ts, "status", "--json"], capture_output=True, text=True, timeout=10)
+        if res.stdout:
+            data = json.loads(res.stdout)
+            if isinstance(data, dict):
+                backend = str(data.get("BackendState") or "")
+    except (OSError, subprocess.SubprocessError, ValueError):
+        backend = ""
+    if backend == "Running":
+        r.line("ok", f"Tailscale BackendState: {backend}")
+    else:
+        r.line(
+            "fail",
+            f"Tailscale BackendState: {backend or 'unknown'} (not Running)",
+            "tailscale up\nor rerun: agy-at-home setup",
+        )
 
 
 def doctor(live: bool = False) -> int:
@@ -165,6 +212,7 @@ def doctor(live: bool = False) -> int:
             r.line("warn", f"{url}/health didn't answer from here ({code or body})",
                    "The Gemini web app connects from Google's servers, so this URL must work from the internet.\n"
                    f"check your tunnel: {docs}#public-url")
+    _check_tailscale_tunnel(r, url)
     if env.get("ACCESS") != "full" and env.get("WORKSPACE"):
         r.line("warn", f"sandboxed mode: the model only sees {env['WORKSPACE']}",
                "open sessions in folders under it; agy-at-home is mostly tested with ACCESS=full")
@@ -236,14 +284,23 @@ def doctor(live: bool = False) -> int:
             name = json.loads(body).get("Browser", "a browser")
         except ValueError:
             name = "a browser"
-        r.line("ok", f"{name} is listening on debugging port {config.CDP_PORT}; the bridge will use it")
+        r.line("ok", f"attached to a browser already listening on port {config.CDP_PORT} ({name})")
     else:
         browser = _browser_binary()
         profile = _browser_profile()
         if not browser:
-            r.line("fail", f"no Chrome or Chromium found, and nothing listens on debugging port {config.CDP_PORT}",
-                   "install Google Chrome or Chromium, or set AGY_AT_HOME_BROWSER to a Chromium-based browser\n"
-                   f"(Brave, Edge, Vivaldi). Firefox and Safari don't work. See {docs}#3-the-browser")
+            configured = (os.environ.get("AGY_AT_HOME_BROWSER") or "").strip()
+            if configured:
+                r.line(
+                    "fail",
+                    f"configured browser {configured!r} (AGY_AT_HOME_BROWSER) was not found, and nothing listens on debugging port {config.CDP_PORT}",
+                    "fix or clear AGY_AT_HOME_BROWSER (e.g. `agy-at-home config set AGY_AT_HOME_BROWSER <name>`)\n"
+                    f"or install that browser. See {docs}#choosing-the-browser",
+                )
+            else:
+                r.line("fail", f"no Chrome or Chromium found, and nothing listens on debugging port {config.CDP_PORT}",
+                       "install Google Chrome or Chromium, or set AGY_AT_HOME_BROWSER to a Chromium-based browser\n"
+                       f"(Brave, Edge, Vivaldi). Firefox and Safari don't work. See {docs}#choosing-the-browser")
         else:
             r.line("ok", f"not running yet; the bridge will start {browser} on port {config.CDP_PORT}")
             if "/snap/" in browser or os.path.realpath(browser).endswith("/snap"):

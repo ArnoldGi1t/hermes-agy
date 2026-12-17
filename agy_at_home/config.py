@@ -98,6 +98,14 @@ def append_private(path: Path, text: str) -> None:
         os.close(fd)
 
 
+_CONFIG_KEY_RE = re.compile(r"AGY_AT_HOME_[A-Z][A-Z0-9_]*")
+
+
+def valid_config_key(key: str) -> bool:
+    """Return True if key is a valid AGY_AT_HOME_* setting name."""
+    return bool(_CONFIG_KEY_RE.fullmatch(key))
+
+
 def set_config_value(key: str, value: str, path: Path | None = None, update_env: bool = True) -> Path:
     """Atomically set KEY=VALUE in the user config file, preserving comments and other entries."""
     target = Path(path).expanduser() if path is not None else CONFIG

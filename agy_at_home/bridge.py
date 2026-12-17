@@ -30,8 +30,10 @@ Settings (environment variables; all optional except the connector name if you r
                                  default account is used.
   AGY_AT_HOME_CONNECTOR          the connector's name in the web app (default "AGY at Home")
   AGY_AT_HOME_CDP_PORT           browser remote-debugging port (default 9226)
-  AGY_AT_HOME_BROWSER            Chrome/Chromium executable (default: first of google-chrome,
-                                 google-chrome-stable, chromium, chromium-browser)
+  AGY_AT_HOME_BROWSER            Chromium-based browser executable (name on PATH or full path;
+                                 default: first of google-chrome, google-chrome-stable, chromium,
+                                 chromium-browser, brave-browser, brave, microsoft-edge,
+                                 microsoft-edge-stable, vivaldi, vivaldi-stable)
   AGY_AT_HOME_BROWSER_PROFILE    browser user-data dir (default ~/.config/agy-at-home/browser-profile)
   AGY_AT_HOME_BROWSER_ARGS       extra browser flags, space separated
   AGY_AT_HOME_DISPLAY            DISPLAY to give the browser and agent-browser when the shell has
@@ -150,13 +152,41 @@ def _browser_log() -> int:
     return os.open(BROWSER_LOG, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
 
 
+BROWSER_CANDIDATES = (
+    "google-chrome",
+    "google-chrome-stable",
+    "chromium",
+    "chromium-browser",
+    "brave-browser",
+    "brave",
+    "microsoft-edge",
+    "microsoft-edge-stable",
+    "vivaldi",
+    "vivaldi-stable",
+)
+
+
 def browser_binary() -> str | None:
-    if configured := os.environ.get("AGY_AT_HOME_BROWSER"):
-        return shutil.which(configured)
-    return next(
-        (p for n in ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser") if (p := shutil.which(n))),
-        None,
-    )
+    configured = (os.environ.get("AGY_AT_HOME_BROWSER") or "").strip()
+    if configured:
+        return shutil.which(os.path.expanduser(configured))
+    return next((p for n in BROWSER_CANDIDATES if (p := shutil.which(n))), None)
+
+
+def installed_browsers() -> list[str]:
+    """Return distinct installed Chromium-based browsers in default search order."""
+    found: list[str] = []
+    seen: set[str] = set()
+    for name in BROWSER_CANDIDATES:
+        path = shutil.which(name)
+        if not path:
+            continue
+        real = os.path.realpath(path)
+        if real in seen:
+            continue
+        seen.add(real)
+        found.append(path)
+    return found
 
 
 def browser_session(project: Path) -> str:
@@ -384,6 +414,9 @@ def ensure_browser() -> None:
         return
     binary = browser_binary()
     if not binary:
+        configured = (os.environ.get("AGY_AT_HOME_BROWSER") or "").strip()
+        if configured:
+            raise RuntimeError(f"configured browser {configured!r} (AGY_AT_HOME_BROWSER) was not found")
         raise RuntimeError("no browser executable found (set AGY_AT_HOME_BROWSER to a Chrome/Chromium binary)")
     log("starting browser")
     prof = profile_dir()

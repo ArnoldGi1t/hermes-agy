@@ -1,0 +1,262 @@
+"""Tests for browser selection, doctor/setup browser messages, and `agy-at-home config set/get/list`."""
+
+import io
+import os
+import tempfile
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from unittest import mock
+
+# Never pick up this machine's own MCP server.
+os.environ["AGY_AT_HOME_SERVER_UNIT"] = "agyh-test-no-such-unit"
+os.environ["AGY_AT_HOME_SERVER_ENV"] = "/nonexistent/agy-at-home-test/server.env"
+
+from agy_at_home import bridge, cli, config, doctor, setup  # noqa: E402
+
+
+EXPECTED_ORDER = (
+    "google-chrome",
+    "google-chrome-stable",
+    "chromium",
+    "chromium-browser",
+    "brave-browser",
+    "brave",
+    "microsoft-edge",
+    "microsoft-edge-stable",
+    "vivaldi",
+    "vivaldi-stable",
+)
+
+
+class BrowserBinaryTest(unittest.TestCase):
+    def test_default_search_order_exact(self) -> None:
+        self.assertEqual(bridge.BROWSER_CANDIDATES, EXPECTED_ORDER)
+        seen: list[str] = []
+
+        def fake_which(name: str) -> str | None:
+            seen.append(name)
+            return None
+
+        with (
+            mock.patch.dict(os.environ, {}, clear=False),
+            mock.patch("shutil.which", side_effect=fake_which),
+        ):
+            os.environ.pop("AGY_AT_HOME_BROWSER", None)
+            self.assertIsNone(bridge.browser_binary())
+
+        self.assertEqual(seen, list(EXPECTED_ORDER))
+
+    def test_default_picks_first_available_in_order(self) -> None:
+        available = {
+            "brave-browser": "/usr/bin/brave-browser",
+            "vivaldi": "/usr/bin/vivaldi",
+        }
+        with (
+            mock.patch.dict(os.environ, {}, clear=False),
+            mock.patch("shutil.which", side_effect=lambda n: available.get(n)),
+        ):
+            os.environ.pop("AGY_AT_HOME_BROWSER", None)
+            self.assertEqual(bridge.browser_binary(), "/usr/bin/brave-browser")
+            self.assertEqual(
+                bridge.installed_browsers(),
+                ["/usr/bin/brave-browser", "/usr/bin/vivaldi"],
+            )
+
+    def test_configured_name_wins_over_default(self) -> None:
+        available = {
+            "google-chrome": "/usr/bin/google-chrome",
+            "vivaldi-stable": "/usr/bin/vivaldi-stable",
+        }
+        with (
+            mock.patch.dict(os.environ, {"AGY_AT_HOME_BROWSER": "vivaldi-stable"}),
+            mock.patch("shutil.which", side_effect=lambda n: available.get(n)),
+        ):
+            self.assertEqual(bridge.browser_binary(), "/usr/bin/vivaldi-stable")
+
+    def test_configured_absolute_path(self) -> None:
+        custom = "/opt/custom-browser/bin/my-chromium"
+        with (
+            mock.patch.dict(os.environ, {"AGY_AT_HOME_BROWSER": custom}),
+            mock.patch("shutil.which", side_effect=lambda n: custom if n == custom else None),
+        ):
+            self.assertEqual(bridge.browser_binary(), custom)
+
+    def test_configured_but_missing_returns_none_without_fallback(self) -> None:
+        available = {"google-chrome": "/usr/bin/google-chrome"}
+        with (
+            mock.patch.dict(os.environ, {"AGY_AT_HOME_BROWSER": "no-such-browser"}),
+            mock.patch("shutil.which", side_effect=lambda n: available.get(n)),
+        ):
+            self.assertIsNone(bridge.browser_binary())
+
+
+class SetupAndDoctorBrowserTest(unittest.TestCase):
+    def test_setup_check_browser_single_installed(self) -> None:
+        available = {"brave-browser": "/usr/bin/brave-browser"}
+        with (
+            mock.patch.dict(os.environ, {}, clear=False),
+            mock.patch.object(doctor, "_get", return_value=(0, "refused")),
+            mock.patch("shutil.which", side_effect=lambda n: available.get(n)),
+        ):
+            os.environ.pop("AGY_AT_HOME_BROWSER", None)
+            ok, msg = setup._check_browser()
+        self.assertTrue(ok)
+        self.assertEqual(msg, "Browser: /usr/bin/brave-browser")
+
+    def test_setup_check_browser_multiple_installed_prints_hint(self) -> None:
+        available = {
+            "google-chrome": "/usr/bin/google-chrome",
+            "brave-browser": "/usr/bin/brave-browser",
+        }
+        with (
+            mock.patch.dict(os.environ, {}, clear=False),
+            mock.patch.object(doctor, "_get", return_value=(0, "refused")),
+            mock.patch("shutil.which", side_effect=lambda n: available.get(n)),
+        ):
+            os.environ.pop("AGY_AT_HOME_BROWSER", None)
+            ok, msg = setup._check_browser()
+        self.assertTrue(ok)
+        self.assertIn("Browser: /usr/bin/google-chrome", msg)
+        self.assertIn("agy-at-home config set AGY_AT_HOME_BROWSER <name>", msg)
+
+    def test_setup_check_browser_configured_but_missing(self) -> None:
+        available = {"google-chrome": "/usr/bin/google-chrome"}
+        with (
+            mock.patch.dict(os.environ, {"AGY_AT_HOME_BROWSER": "/opt/missing/browser"}),
+            mock.patch.object(doctor, "_get", return_value=(0, "refused")),
+            mock.patch("shutil.which", side_effect=lambda n: available.get(n)),
+        ):
+            ok, msg = setup._check_browser()
+        self.assertFalse(ok)
+        self.assertIn("configured browser", msg)
+        self.assertIn("/opt/missing/browser", msg)
+
+    def test_doctor_attached_and_configured_missing_messages(self) -> None:
+        def fake_get_attached(url: str, **kwargs):
+            if "/json/version" in url:
+                return 200, '{"Browser": "Chrome/132.0"}'
+            return 0, "refused"
+
+        buf = io.StringIO()
+        with (
+            mock.patch.object(doctor, "_get", side_effect=fake_get_attached),
+            mock.patch.object(config, "server_install", return_value={"unit": "u", "unit_found": False, "dir": None, "env_file": "/nonexistent", "env": {}}),
+            mock.patch("shutil.which", return_value=None),
+            redirect_stdout(buf),
+        ):
+            doctor.doctor(live=False)
+        self.assertIn(f"attached to a browser already listening on port {config.CDP_PORT}", buf.getvalue())
+
+        buf2 = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, {"AGY_AT_HOME_BROWSER": "missing-browser"}),
+            mock.patch.object(doctor, "_get", return_value=(0, "refused")),
+            mock.patch.object(config, "server_install", return_value={"unit": "u", "unit_found": False, "dir": None, "env_file": "/nonexistent", "env": {}}),
+            mock.patch("shutil.which", return_value=None),
+            redirect_stdout(buf2),
+        ):
+            doctor.doctor(live=False)
+        self.assertIn("configured browser 'missing-browser' (AGY_AT_HOME_BROWSER) was not found", buf2.getvalue())
+
+
+class ConfigCLITest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp())
+        self.conf = self.tmp / "config"
+
+    def _run_config(self, *args: str) -> tuple[int, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with (
+            mock.patch.object(config, "CONFIG", self.conf),
+            redirect_stdout(out),
+            redirect_stderr(err),
+        ):
+            rc = cli._cmd_config(list(args))
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_valid_config_key(self) -> None:
+        for good in ("AGY_AT_HOME_BROWSER", "AGY_AT_HOME_CDP_PORT", "AGY_AT_HOME_MODEL", "AGY_AT_HOME_A1"):
+            self.assertTrue(config.valid_config_key(good), good)
+        for bad in (
+            "",
+            "PATH",
+            "FOO",
+            "AGY_AT_HOME_",
+            "agy_at_home_browser",
+            "AGY_AT_HOME_1BAD",
+            "AGY_AT_HOME_FOO-BAR",
+            "AGY_AT_HOME_FOO=BAR",
+            "AGY_AT_HOME_FOO\nBAR",
+        ):
+            self.assertFalse(config.valid_config_key(bad), bad)
+
+    def test_set_get_list_round_trip(self) -> None:
+        rc, out, err = self._run_config("list")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(out, "")
+
+        rc, out, err = self._run_config("get", "AGY_AT_HOME_BROWSER")
+        self.assertEqual(rc, 1)
+        self.assertEqual(out, "")
+
+        with mock.patch.dict(os.environ, {}, clear=False):
+            rc, out, err = self._run_config("set", "AGY_AT_HOME_BROWSER", "brave-browser")
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(out.strip(), "AGY_AT_HOME_BROWSER=brave-browser")
+
+            rc, out, err = self._run_config("set", "AGY_AT_HOME_CDP_PORT", "9333")
+            self.assertEqual(rc, 0, err)
+
+            rc, out, err = self._run_config("get", "AGY_AT_HOME_BROWSER")
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(out.strip(), "brave-browser")
+
+            # Overwrite existing value
+            rc, out, err = self._run_config("set", "AGY_AT_HOME_BROWSER", "/usr/bin/vivaldi")
+            self.assertEqual(rc, 0, err)
+            rc, out, err = self._run_config("get", "AGY_AT_HOME_BROWSER")
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(out.strip(), "/usr/bin/vivaldi")
+
+            # Non-AGY_AT_HOME_* keys in the file are ignored by `config list`
+            self.conf.write_text(self.conf.read_text() + "UNRELATED_KEY=ignore\n")
+            rc, out, err = self._run_config("list")
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(
+                out.splitlines(),
+                [
+                    "AGY_AT_HOME_BROWSER=/usr/bin/vivaldi",
+                    "AGY_AT_HOME_CDP_PORT=9333",
+                ],
+            )
+
+    def test_invalid_keys_and_values_rejected(self) -> None:
+        rc, _, err = self._run_config("set", "PATH", "/tmp")
+        self.assertEqual(rc, 2)
+        self.assertIn("invalid key", err)
+
+        rc, _, err = self._run_config("set", "AGY_AT_HOME_bad", "x")
+        self.assertEqual(rc, 2)
+        self.assertIn("invalid key", err)
+
+        rc, _, err = self._run_config("set", "AGY_AT_HOME_BROWSER", "chrome\nAGY_AT_HOME_MODEL=fast")
+        self.assertEqual(rc, 2)
+        self.assertIn("newlines", err)
+
+        rc, _, err = self._run_config("get", "NOT_ALLOWED")
+        self.assertEqual(rc, 2)
+        self.assertIn("invalid key", err)
+
+        rc, _, _ = self._run_config("set", "AGY_AT_HOME_BROWSER")
+        self.assertEqual(rc, 2)
+
+        rc, _, _ = self._run_config("get")
+        self.assertEqual(rc, 2)
+
+        rc, _, _ = self._run_config("list", "extra")
+        self.assertEqual(rc, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

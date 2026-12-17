@@ -34,8 +34,10 @@
 # Connector name in the web app's @ menu (default: AGY at Home).
 #AGY_AT_HOME_CONNECTOR=AGY at Home
 
-# Chromium-based browser binary (Chrome, Chromium, Brave, Edge, Vivaldi). Default: the first of
-# google-chrome, google-chrome-stable, chromium, chromium-browser on PATH.
+# Chromium-based browser binary (name on PATH or full path). Default: the first of
+# google-chrome, google-chrome-stable, chromium, chromium-browser, brave-browser, brave,
+# microsoft-edge, microsoft-edge-stable, vivaldi, vivaldi-stable on PATH.
+# You can also set this with: agy-at-home config set AGY_AT_HOME_BROWSER brave-browser
 #AGY_AT_HOME_BROWSER=/usr/bin/brave-browser
 
 # Browser profile folder. Use a dedicated profile, signed in to Google once.
