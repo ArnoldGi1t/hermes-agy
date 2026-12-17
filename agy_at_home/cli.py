@@ -12,17 +12,18 @@ import sys
 import uuid
 from pathlib import Path
 
-from agy_at_home import VERSION, acp, config, doctor, runner, setup
+from agy_at_home import VERSION, acp, config, doctor, runner, setup, uninstall
 
 USAGE = f"""agy-at-home {VERSION}: run the Gemini web app as an ACP agent or from the terminal.
 
-  agy-at-home setup [options]                 guided, resumable setup from fresh install to working connector
-  agy-at-home ask [options] [QUESTION...]     ask a question about a folder (answer on stdout)
-  agy-at-home acp                             speak ACP over stdin/stdout (default on non-tty stdin)
-  agy-at-home doctor [--live]                 check every part of the setup
-  agy-at-home config [t3|zed|all]             print the snippet that registers agy-at-home with a client
-  agy-at-home server <cmd>                    control the MCP server (status|start|stop|restart|logs|passphrase)
-  agy-at-home bridge [bridge flags]           run the bridge directly
+  agy-at-home setup [options]                    guided, resumable setup from fresh install to working connector
+  agy-at-home ask [options] [QUESTION...]        ask a question about a folder (answer on stdout)
+  agy-at-home acp                                speak ACP over stdin/stdout (default on non-tty stdin)
+  agy-at-home doctor [--live]                    check every part of the setup
+  agy-at-home config [t3|zed|all]                print the snippet that registers agy-at-home with a client
+  agy-at-home server <cmd>                       control the MCP server (status|start|stop|restart|logs|passphrase)
+  agy-at-home bridge [bridge flags]              run the bridge directly
+  agy-at-home uninstall [--yes] [--keep-config]  remove AGY at Home from this machine
   agy-at-home --version | --help
 
 Settings: {config.CONFIG} (KEY=VALUE lines; see config.example). Guide: {config.DOCS}
@@ -238,10 +239,12 @@ def _cmd_server(argv: list[str]) -> int:
     if sub == "status":
         return subprocess.run(["systemctl", "--user", "status", "--no-pager", *units, *rest]).returncode
     if sub == "start":
+        subprocess.run(["systemctl", "--user", "reset-failed", *units], capture_output=True)
         return subprocess.run(["systemctl", "--user", "enable", "--now", *units]).returncode
     if sub == "stop":
         return subprocess.run(["systemctl", "--user", "disable", "--now", *units]).returncode
     if sub == "restart":
+        subprocess.run(["systemctl", "--user", "reset-failed", *units], capture_output=True)
         return subprocess.run(["systemctl", "--user", "restart", *units]).returncode
     if sub == "logs":
         args = [a for u in units for a in ("-u", u)]
@@ -307,6 +310,8 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_server(rest)
     if cmd == "bridge":
         return _cmd_bridge(rest)
+    if cmd == "uninstall":
+        return uninstall.main(rest)
     if cmd in ("-V", "--version", "version"):
         print(f"agy-at-home {VERSION}")
         return 0

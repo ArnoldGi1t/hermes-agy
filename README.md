@@ -25,10 +25,16 @@
 
 ```bash
 git clone https://github.com/Wizhill05/agy-at-home.git && cd agy-at-home
-./install.sh          # installs into /usr/local (uses sudo), then launches guided setup
+./install.sh          # never run with sudo; it asks for your password when a step needs root
 ```
 
-`./install.sh` offers to start **`agy-at-home setup`**, which walks you through requirements, a public HTTPS URL (Tailscale Funnel recommended), the MCP server, Google sign-in, adding the Gemini connector with live confirmation, and an end-to-end test. Both `./install.sh` and `agy-at-home setup` can be interrupted with Ctrl+C and re-run to resume where they stopped.
+Press Enter to accept each default (`Run setup now? [Y/n]`, installing missing packages, full access + Tailscale Funnel). **`agy-at-home setup`** installs what is missing, sets up your public HTTPS address, and starts the server. You only do three things yourself, in a browser:
+
+- sign in to Tailscale (and approve Funnel if Tailscale asks)
+- sign in to Google in the browser window setup opens
+- add the connector in Gemini (setup opens the page, copies the URL, and shows each click)
+
+Both `./install.sh` and `agy-at-home setup` can be interrupted with Ctrl+C and re-run to resume where they stopped. Never run `./install.sh`, `agy-at-home setup`, or `agy-at-home uninstall` with `sudo`.
 
 Once setup completes:
 
@@ -40,6 +46,27 @@ agy-at-home config t3                     # prints the T3 Code provider entry (o
 `PREFIX=~/.local ./install.sh` installs without sudo into `~/.local/lib/agy-at-home` and `~/.local/bin`. Root-owned is the default because in full mode the model has no sudo and cannot replace files under `/usr/local`. For scripted/manual setup details, see [docs/setup.md](docs/setup.md).
 
 Requirements: Linux with systemd, Python 3.10+ for the agent/CLI (standard library only), `uv` (Python 3.12+) and `bubblewrap` for the server, Node.js 18+ for `agent-browser`, a Chromium-based browser, and a personal Google account (18+, US, Gemini Apps History on, English) with custom connectors in the Gemini web app. Without a paid Google AI plan, only `auto` mode is available (no Task mode); setup configures `AGY_AT_HOME_MODEL=auto` automatically.
+
+## Connect Gemini (the only manual part)
+
+Requirements: a personal Google account (18+, US, **Gemini Apps History** on, language **English**).
+
+`agy-at-home setup` opens the Connectors page (`https://gemini.google.com/u/<n>/customize/connectors`) in the bridge browser and copies `<public-url>/mcp` to your clipboard. Follow the six screens:
+
+1. Click **+** (Create custom app) at the top right.
+2. **MCP Server URL:** paste `https://<your-host>/mcp` (copied to the clipboard), then click **Next**.
+3. Tick **"I understand and accept…"**, then click **Connect**.
+4. Google: **"Link your Google Account and …"** — click **Agree and continue**.
+5. **"Authorize AGY at Home"** page from this machine: enter the **Passphrase** (`agy-at-home server passphrase`), then click **Authorize**.
+6. **"Save your custom app"**: set **App name** to **AGY at Home**, then click **Connect**.
+
+Optional (for unattended runs): on the same Connectors page under **Custom apps** → **AGY at Home** → **Available actions**, set **Read only** and **Write / delete** to **Allow**. Otherwise Gemini asks before tool calls and AGY at Home clicks "Allow once" for you.
+
+Check everything end to end at any time:
+
+```bash
+agy-at-home doctor --live
+```
 
 ## CLI usage
 
@@ -96,6 +123,7 @@ Other subcommands:
 - `agy-at-home config [t3|zed|all]`: print client config snippets with your install path filled in.
 - `agy-at-home server status|start|stop|restart|logs|passphrase [NEW]`: control the MCP server service.
 - `agy-at-home bridge [flags]`: run the low-level browser bridge directly.
+- `agy-at-home uninstall [--yes] [--keep-config]`: remove AGY at Home, its systemd user units, and its Tailscale Funnel mapping.
 
 ## Using it from an ACP client
 
