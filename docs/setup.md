@@ -37,7 +37,7 @@ You need:
 
 ### Plans
 
-- **Paid Google AI plan:** gives you `deep` ("Deeper analysis"), `code` ("Code & complex work"), `fast`, `auto`, and **Task mode** (the default).
+- **Paid Google AI plan:** gives you `deep` ("Deeper analysis"), `fast` ("Everyday help"), `auto`, and **Task mode** (the default). `code` ("Code & complex work") only works on plans that include it; `agy-at-home bridge --probe` shows what your account has.
 - **Free Google account (no paid plan):** only **Auto** mode is available and there is no Task mode. AGY at Home still works with `-m auto`. `agy-at-home setup` detects this automatically and saves `AGY_AT_HOME_MODEL=auto` in `~/.config/agy-at-home/config`.
 
 ## Guided setup (recommended)

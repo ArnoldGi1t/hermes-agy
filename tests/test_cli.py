@@ -145,7 +145,7 @@ class CLITest(unittest.TestCase):
     def test_version(self):
         r = self.run_cli("--version")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(r.stdout.strip(), "agy-at-home 0.3.0")
+        self.assertEqual(r.stdout.strip(), "agy-at-home 0.4.0")
 
     def test_ask_honours_default_model_from_config_and_env(self):
         conf = self.tmp / "model-config"

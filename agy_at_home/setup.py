@@ -462,27 +462,18 @@ def _setup_tailscale(ctx: SetupContext, port: int) -> str:
         ok_line(f"Tailscale machine: {dns}")
 
         while True:
-            fr = subprocess.run([ts, "funnel", "--bg", str(port)], capture_output=True, text=True, timeout=30)
-            combined = (fr.stdout or "") + "\n" + (fr.stderr or "")
+            print(f"Running: tailscale funnel --bg {port}")
+            print(_dim("  (If Funnel isn't enabled for your tailnet yet, tailscale prints a link: open it and"
+                       " approve; this continues by itself.)"))
+            # Not captured: tailscale may print an enable link and wait until it's approved.
+            fr = subprocess.run([ts, "funnel", "--bg", str(port)])
             if fr.returncode == 0:
                 ok_line(f"Tailscale Funnel enabled -> {url}")
                 return url
-            url_match = re.search(r"https://login\.tailscale\.com/\S+", combined)
-            if url_match:
-                enable_url = url_match.group(0).rstrip(".,)")
-                fail_line("Funnel is not enabled for your tailnet yet.", f"Open this link to enable it:\n{enable_url}")
-                ctx.wait_enter("Press Enter once Funnel is enabled... ")
-                continue
-            if any(k in combined.lower() for k in ("operator", "access denied", "permission denied", "root")):
-                user = os.environ.get("USER", "$USER")
-                fail_line(
-                    "Tailscale needs operator permission for your user.",
-                    f"Run: sudo tailscale set --operator={user}",
-                )
-                ctx.wait_enter("Press Enter after running that command... ")
-                continue
-            fail_line("`tailscale funnel --bg` failed", combined.strip() or f"exit {fr.returncode}")
-            ctx.wait_enter("Fix the issue above and press Enter to retry... ")
+            user = os.environ.get("USER", "$USER")
+            fail_line("`tailscale funnel --bg` failed (see its message above).",
+                      f"If it says access denied, run: sudo tailscale set --operator={user}")
+            ctx.wait_enter("Fix the issue and press Enter to retry... ")
 
 
 def _setup_cloudflare_named(ctx: SetupContext, port: int) -> tuple[str, str]:
@@ -922,7 +913,10 @@ def run_plan(ctx: SetupContext) -> None:
 # ---------------------------------------------------------------------------
 
 def _read_oauth_ids(oauth_path: Path) -> tuple[set[str], set[str]]:
-    """Return (refresh_token_ids, client_ids) from <STATE_DIR>/oauth.json."""
+    """Return (refresh_token_ids, ids of clients that hold a refresh token) from <STATE_DIR>/oauth.json.
+
+    A refresh token is replaced every time any connection renews, so a new token alone doesn't mean
+    a new connector. Adding a custom app registers a new OAuth client, so setup watches client ids."""
     try:
         data = json.loads(oauth_path.read_text())
     except (OSError, ValueError):
@@ -930,10 +924,10 @@ def _read_oauth_ids(oauth_path: Path) -> tuple[set[str], set[str]]:
     if not isinstance(data, dict):
         return set(), set()
     refresh = data.get("refresh")
-    clients = data.get("clients")
-    r_ids = set(refresh.keys()) if isinstance(refresh, dict) else set()
-    c_ids = set(clients.keys()) if isinstance(clients, dict) else set()
-    return r_ids, c_ids
+    if not isinstance(refresh, dict):
+        return set(), set()
+    clients = {v.get("client_id") for v in refresh.values() if isinstance(v, dict) and v.get("client_id")}
+    return set(refresh.keys()), clients
 
 
 def _read_passphrase(state_dir: Path) -> str:
@@ -1017,7 +1011,7 @@ def run_connector(ctx: SetupContext) -> None:
     public_url = ctx.answers.get("public_url") or config.server_install().get("env", {}).get("PUBLIC_URL", "")
     mcp_url = f"{public_url.rstrip('/')}/mcp"
 
-    initial_refresh, _ = _read_oauth_ids(oauth_path)
+    initial_refresh, initial_clients = _read_oauth_ids(oauth_path)
     if initial_refresh:
         if ctx.confirm("Your server already has a saved OAuth connection. Already connected?", default=True):
             ok_line("Using existing OAuth connection")
@@ -1038,8 +1032,8 @@ def run_connector(ctx: SetupContext) -> None:
     print('Waiting for Gemini to connect… (Ctrl+C to stop; run "agy-at-home setup" to continue later)')
     start = time.monotonic()
     while True:
-        cur_refresh, _ = _read_oauth_ids(oauth_path)
-        if cur_refresh - initial_refresh:
+        _, cur_clients = _read_oauth_ids(oauth_path)
+        if cur_clients - initial_clients:
             print()
             ok_line("Gemini connected to your server")
             break
@@ -1212,6 +1206,11 @@ def run_setup(
             ctx.save()
             print(f'\nSetup paused at step {idx} ({step.title}). Run "agy-at-home setup" to continue.')
             return 130
+        except Exception as e:   # a step gave up (e.g. server install failed): keep progress, no traceback
+            ctx.save()
+            fail_line(f"Step {idx} of {total} ({step.title}) stopped: {e}",
+                      'Fix the problem above, then run "agy-at-home setup" to continue from this step.')
+            return 1
 
     state["completed"] = True
     ctx.save()

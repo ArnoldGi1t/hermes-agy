@@ -433,7 +433,9 @@ def _http_health_ok(url: str, timeout: float, *, use_proxy: bool) -> bool:
         else urllib.request.build_opener(urllib.request.ProxyHandler({}))
     )
     try:
-        with opener.open(url, timeout=timeout) as resp:
+        # A named user agent: Cloudflare's bot protection answers 403 to the default "Python-urllib"
+        req = urllib.request.Request(url, headers={"User-Agent": "agy-at-home"})
+        with opener.open(req, timeout=timeout) as resp:
             return 200 <= getattr(resp, "status", 200) < 400
     except (OSError, ValueError):
         return False
@@ -455,7 +457,7 @@ def check_mcp_server() -> None:
         )
 
     if not public_url:
-        log("debug: no PUBLIC_URL in server env; skipping public health check")
+        pass   # no public URL known (server run by hand); only the local check applies
         return
 
     remaining = max(1.0, min(5.0, 6.0 - (time.monotonic() - t0)))
@@ -476,7 +478,7 @@ def _mode_matches(current: str, want: str, alias: str | None = None) -> bool:
     if not current:
         return False
     cur = current.lower()
-    return cur == want.lower() or (alias is not None and cur == alias.lower())
+    return cur == want.lower() or (alias is not None and (cur == alias.lower() or cur.endswith(" " + alias.lower())))
 
 
 def _visible_dialog(br: Browser) -> dict | None:
@@ -530,8 +532,18 @@ def _select_mode(br: Browser, want: str, alias: str | None = None) -> tuple[bool
 
     br.run("click", br.ref(r'button "Open mode picker'))
     br.run("wait", "600")
+    # The picker button shows the model's name once a mode is picked on paid accounts ("Gemini Neon"),
+    # and the menu item carries it after the mode label ("Deeper analysis 4 Neon"): accept either.
+    item = re.search(rf'menuitemradio "(?:Selected )?{re.escape(want)}\b([^"]*)"[^\n]*?\bref=(e\d+)',
+                     br.run("snapshot", "-i"), re.I)
+    codename = item.group(1).split()[-1] if item and item.group(1).split() else None
+    if codename and codename.lower() != want.lower():
+        alias = codename
     try:
-        br.run("find", "text", want, "click")
+        if item:   # the menu item itself; "find text" can hit another element with the same words
+            br.run("click", "@" + item.group(2))
+        else:
+            br.run("find", "text", want, "click")
     except RuntimeError:
         br.run("press", "Escape", check=False)
         return False, current, False
@@ -547,8 +559,9 @@ def _select_mode(br: Browser, want: str, alias: str | None = None) -> tuple[bool
             return False, after or current, True
         menu_open = bool(re.search(r"\bmenuitemradio\b", snap))
         picked = _read_picker_mode(snap)
-        if not menu_open and picked:
-            return _mode_matches(picked, want, alias), picked, False
+        # The label updates a moment after the menu closes: keep polling until it matches.
+        if not menu_open and picked and _mode_matches(picked, want, alias):
+            return True, picked, False
         if i < 7:
             time.sleep(0.5)
 
@@ -575,13 +588,17 @@ def extract_limit_message(*texts: str) -> str | None:
     return None
 
 
+_PICKED_LABEL: str | None = None   # the picker's label right after start_chat() chose the mode
+
+
 def _warn_if_mode_switched(br: Browser, model: str) -> None:
+    """Compare against the label we saw when we picked the mode (on paid accounts that's the model's
+    name, e.g. "Gemini Neon", not the mode's), so only a real switch is reported."""
+    if not _PICKED_LABEL:
+        return
     try:
-        resolved = _MODEL_ALIASES.get(model, model)
-        want = MODELS[resolved]
-        alias = model if model in _MODEL_ALIASES else None
         current = _read_picker_mode(br.run("snapshot", "-i", check=False))
-        if current and not _mode_matches(current, want, alias):
+        if current and current.lower() != _PICKED_LABEL.lower():
             log(f"Gemini switched this chat to {current}")
     except Exception:
         pass
@@ -646,6 +663,8 @@ def start_chat(br: Browser, project: Path, qid: str, question: str, window: int,
                 'Use -m auto (accounts without a paid plan only get Auto), or sign in with another account.'
             )
         log(f"model: {current}")
+        global _PICKED_LABEL
+        _PICKED_LABEL = current
     if task:   # Task mode (the Chat/Task switch under the prompt box)
         task_btn = br.try_ref(r'button "Task"', tries=2, delay=0.5)
         if task_btn:
@@ -705,10 +724,17 @@ def probe_account(account: str = ACCOUNT, connector: str = CONNECTOR) -> dict:
 
         modes: dict[str, bool] = {"auto": True, "fast": False, "deep": False, "code": False}
         if br.try_ref(r'button "Open mode picker', tries=5, delay=0.5):
+            initial = _read_picker_mode(br.run("snapshot", "-i"))
+            labels: dict[str, str] = {}
             for key in ("fast", "deep", "code"):
-                ok, _, _ = _select_mode(br, MODELS[key])
+                ok, label, _ = _select_mode(br, MODELS[key])
                 modes[key] = ok
-            _select_mode(br, MODELS["auto"])
+                if ok:
+                    labels[key] = label
+            # Leave the picker as the user had it
+            back = next((k for k, lbl in labels.items() if lbl.lower() == initial.lower()), None)
+            back = back or next((k for k in MODELS if MODELS[k].lower() == initial.lower()), "auto")
+            _select_mode(br, MODELS[back])
 
         task_mode = bool(br.try_ref(r'button "Task"', tries=2, delay=0.5))
 

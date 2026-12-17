@@ -16,6 +16,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
+import agy_at_home
 from agy_at_home import config, setup
 
 CLI = Path(__file__).resolve().parent.parent / "bin" / "agy-at-home"
@@ -262,6 +263,18 @@ class SetupTest(unittest.TestCase):
         saved = config.read_env_file(self.config_path)
         self.assertEqual(saved.get("AGY_AT_HOME_MODEL"), "deep")
 
+    def test_renewed_token_for_an_existing_client_is_not_a_new_connection(self):
+        oauth_file = self.state_dir / "oauth.json"
+        oauth_file.write_text(json.dumps({"refresh": {"r0": {"client_id": "claude"}}}))
+        _, before = setup._read_oauth_ids(oauth_file)
+        oauth_file.write_text(json.dumps({"refresh": {"r9": {"client_id": "claude"}}}))   # token renewed
+        tokens, after = setup._read_oauth_ids(oauth_file)
+        self.assertEqual(tokens, {"r9"})
+        self.assertFalse(after - before)
+        oauth_file.write_text(json.dumps({"refresh": {"r9": {"client_id": "claude"}, "r1": {"client_id": "gemini"}}}))
+        _, after = setup._read_oauth_ids(oauth_file)
+        self.assertEqual(after - before, {"gemini"})
+
     def test_connector_confirmation_fires_on_new_refresh_token(self):
         (self.state_dir / "passphrase").write_text("secret-pass-42\n")
         oauth_file = self.state_dir / "oauth.json"
@@ -308,6 +321,7 @@ class SetupTest(unittest.TestCase):
         )
         buf = io.StringIO()
         with mock.patch.dict("sys.modules", {"agy_at_home.bridge": fake_bridge}), \
+             mock.patch.object(agy_at_home, "bridge", fake_bridge, create=True), \
              mock.patch.object(config, "server_state_dir", return_value=self.state_dir), \
              redirect_stdout(buf):
             setup.run_connector(ctx)
@@ -351,6 +365,7 @@ class SetupTest(unittest.TestCase):
             input_fn=lambda _prompt: next(answers),
         )
         with mock.patch.dict("sys.modules", {"agy_at_home.bridge": fake_bridge}), \
+             mock.patch.object(agy_at_home, "bridge", fake_bridge, create=True), \
              mock.patch.object(config, "server_state_dir", return_value=self.state_dir), \
              redirect_stdout(io.StringIO()):
             setup.run_connector(ctx)

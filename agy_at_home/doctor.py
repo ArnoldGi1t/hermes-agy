@@ -44,7 +44,9 @@ class Report:
 def _get(url: str, proxy: bool = False, timeout: float = 5) -> tuple[int, str]:
     opener = urllib.request.build_opener(*([] if proxy else [urllib.request.ProxyHandler({})]))
     try:
-        with opener.open(url, timeout=timeout) as r:
+        # A named user agent: Cloudflare's bot protection answers 403 to the default "Python-urllib"
+        req = urllib.request.Request(url, headers={"User-Agent": f"agy-at-home/{VERSION}"})
+        with opener.open(req, timeout=timeout) as r:
             return r.status, r.read(2000).decode(errors="replace")
     except urllib.error.HTTPError as e:
         return e.code, ""
@@ -295,7 +297,7 @@ def live_test(r: Report, bridge_ok: bool) -> None:
         session = runner.Session(
             id="agyh-livecheck",
             cwd=d,
-            model="fast",
+            model="auto" if config.DEFAULT_MODEL == "auto" else "fast",   # accounts without a paid plan only get Auto
             started=False,
             task=False,
             window="0",

@@ -272,8 +272,11 @@ class FakeBrowser:
         if args[:2] == ("click", "@e91"):
             self.upgrade_modal_heading = None
             return ""
-        if args[:2] == ("find", "text") and len(args) >= 4 and args[3] == "click":
-            target = args[2]
+        modes_by_ref = {f"@e{i}": m for i, m in enumerate(
+            ("Auto", "Everyday help", "Deeper analysis", "Code & complex work"), start=10)}
+        menu_click = args[0] == "click" and len(args) >= 2 and self.menu_open and args[1] in modes_by_ref
+        if menu_click or (args[:2] == ("find", "text") and len(args) >= 4 and args[3] == "click"):
+            target = modes_by_ref[args[1]] if menu_click else args[2]
             self.menu_open = False
             if target in self.allowed_modes:
                 self.mode = target
@@ -516,13 +519,13 @@ class BridgePlansAndErrorsTest(unittest.TestCase):
                     mock.patch.object(bridge, "_server_install", return_value={"env": {"PORT": str(port), "PUBLIC_URL": f"http://127.0.0.1:{port}"}}):
                 bridge.check_mcp_server()
 
-            # 2. Local healthy, no PUBLIC_URL -> skips public check with debug log
+            # 2. Local healthy, no PUBLIC_URL -> skips the public check quietly
             err = io.StringIO()
             with mock.patch.dict(os.environ, {"AGY_AT_HOME_SKIP_SERVER_CHECK": "0"}), \
                     mock.patch.object(bridge, "_server_install", return_value={"env": {"PORT": str(port)}}), \
                     redirect_stderr(err):
                 bridge.check_mcp_server()
-            self.assertIn("skipping public health check", err.getvalue())
+            self.assertEqual(err.getvalue(), "")
 
             # 3. Local closed port -> ServerError (exit 8)
             with mock.patch.dict(os.environ, {"AGY_AT_HOME_SKIP_SERVER_CHECK": "0"}), \
