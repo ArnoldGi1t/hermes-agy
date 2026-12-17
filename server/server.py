@@ -82,10 +82,30 @@ def _under(path: str, roots: list[str]) -> bool:
 
 UID = os.getuid()
 CONFIG_HOME = os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config")
-# STATE_DIR (passphrase, tokens, activity log) and ~/.config/agy-at-home (agent config, server settings
-# and the browser profile with its Google cookies) can live outside HERE.
-HIDDEN = [str(HERE), str(STATE_DIR), os.path.join(CONFIG_HOME, "agy-at-home"), os.path.join(HOME, ".cloudflared"),
+CACHE_HOME = os.environ.get("XDG_CACHE_HOME") or os.path.join(HOME, ".cache")
+AGENT_CONFIG = os.path.join(CONFIG_HOME, "agy-at-home")
+AGENT_CACHE = os.path.join(CACHE_HOME, "agy-at-home")
+
+
+def _agent_setting(name: str) -> str:
+    """A setting from the agent's config file (KEY=value lines), so a custom browser profile is hidden too."""
+    try:
+        with open(os.path.join(AGENT_CONFIG, "config")) as f:
+            for line in f:
+                key, sep, value = line.strip().partition("=")
+                if sep and key.strip().removeprefix("export ").strip() == name:
+                    return os.path.expanduser(value.strip().strip("'\""))
+    except OSError:
+        pass
+    return ""
+
+
+# STATE_DIR (passphrase, tokens, activity log), ~/.config/agy-at-home (agent config, server settings and
+# the browser profile with its Google cookies) and ~/.cache/agy-at-home (sessions and logs the agent
+# writes outside the sandbox) can live outside HERE.
+HIDDEN = [str(HERE), str(STATE_DIR), AGENT_CONFIG, AGENT_CACHE, os.path.join(HOME, ".cloudflared"),
           f"/run/user/{UID}", "/run/docker.sock", "/var/lib/lxd/unix.socket", "/var/snap/lxd/common/lxd/unix.socket"]
+HIDDEN += [p for p in (_agent_setting("AGY_AT_HOME_BROWSER_PROFILE"), _agent_setting("AGY_AT_HOME_CACHE")) if p]
 # Extra protected paths, colon-separated (for example your tunnel credentials or a password store).
 HIDDEN += [os.path.expanduser(p) for p in os.environ.get("AGY_AT_HOME_HIDDEN", "").split(":") if p]
 # Places whose contents later run outside the sandbox: login and shell startup files, the session's
@@ -104,6 +124,9 @@ READONLY += [os.path.expanduser(p) for p in os.environ.get("AGY_AT_HOME_READONLY
 WRITABLE = [os.path.realpath(os.path.expanduser(p)) for p in os.environ.get("AGY_AT_HOME_WRITABLE", "").split(":") if p]
 READONLY = [p for p in READONLY if os.path.realpath(p) not in WRITABLE]
 NO_FILE_TOOLS = ["/proc", "/sys", "/dev"]  # pseudo-filesystems (e.g. /proc/self/mem) are off limits
+if FULL:  # a missing folder can't be hidden, so the model could create it (or a symlink in its place)
+    for p in (AGENT_CONFIG, AGENT_CACHE):
+        os.makedirs(p, mode=0o700, exist_ok=True)
 HIDDEN = [os.path.realpath(p) for p in HIDDEN]
 HIDDEN = sorted({p for p in HIDDEN if not any(q != p and _under(p, [q]) for q in HIDDEN)})
 READONLY = list(dict.fromkeys(p for p in map(os.path.realpath, READONLY) if not _under(p, HIDDEN)))

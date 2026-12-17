@@ -63,11 +63,41 @@ BRIDGE_CMD = (
 )
 
 
+def private_dir(path: Path) -> Path:
+    """Create a folder of ours, mode 700. The cache holds files this process (which runs outside the
+    server's sandbox) writes on every turn, so nothing in it may be a symlink planted by the model."""
+    path.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if path.is_symlink() or not path.is_dir():
+        raise OSError(f"{path} is not a plain folder")
+    if path.stat().st_mode & 0o077:
+        os.chmod(path, 0o700)   # folders made by older versions were group/world readable
+    return path
+
+
+def write_private(path: Path, text: str) -> None:
+    """Replace a file atomically. os.replace swaps the name itself, so a symlink there is replaced, not followed."""
+    private_dir(path.parent)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        os.write(fd, text.encode())
+    finally:
+        os.close(fd)
+    os.replace(tmp, path)
+
+
+def append_private(path: Path, text: str) -> None:
+    private_dir(path.parent)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        os.write(fd, text.encode())
+    finally:
+        os.close(fd)
+
+
 def debug(msg: str) -> None:
     try:
-        CACHE_DIR.mkdir(parents=True, exist_ok=True)
-        with open(AGENT_LOG, "a") as f:
-            f.write(f"{time.strftime('%F %T')} [{os.getpid()}] {msg}\n")
+        append_private(AGENT_LOG, f"{time.strftime('%F %T')} [{os.getpid()}] {msg}\n")
     except OSError:
         pass
 

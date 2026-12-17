@@ -104,7 +104,7 @@ The bridge drives the Gemini web app in a real browser over the Chrome DevTools 
 |---|---|---|
 | Google Chrome | Yes, tested | None; found automatically |
 | Chromium from your distro's package | Yes | None; found automatically |
-| Chromium as a Snap (Ubuntu default) | Yes, with one change | A Snap cannot use a hidden profile folder: set `AGY_AT_HOME_BROWSER_PROFILE=~/agy-at-home-browser`, or install Chrome's `.deb` |
+| Chromium as a Snap (Ubuntu default) | Yes, with one change | A Snap cannot use a hidden profile folder: set `AGY_AT_HOME_BROWSER_PROFILE=~/agy-at-home-browser` in `~/.config/agy-at-home/config` (the server reads it there and hides that folder from the model), or install Chrome's `.deb` |
 | Brave, Edge, Vivaldi, Opera | Should work (Chromium-based), untested | `AGY_AT_HOME_BROWSER=/usr/bin/brave-browser` (or that browser's path) |
 | Flatpak browsers | Untested; sandbox may block CDP or profile folder | Prefer a native package |
 | Firefox, Safari | No | Do not support the CDP protocol `agent-browser` uses |
@@ -263,12 +263,12 @@ Logs to check:
 
 - Agent and ACP calls: `~/.cache/agy-at-home/agent.log`
 - MCP server: `agy-at-home server logs` (or `journalctl --user -u agy-at-home-server -n 100`)
-- Browser startup: `/tmp/agy-at-home-browser.log`
+- Browser startup: `~/.cache/agy-at-home/browser.log`
 
 | Symptom | Likely cause | Fix |
 |---|---|---|
 | AGY at Home does not show up in the client | Wrong `commandPath` or `commandArgs`, or client was not restarted | Run `agy-at-home config t3` (or `zed`), check `commandArgs` is `["acp"]`, restart client, check `agent.log` for `initialize` |
-| Browser fails to start (exit 1) | No display, wrong browser binary, or profile is open in another browser | Close other browsers using that profile; set `AGY_AT_HOME_DISPLAY` or `AGY_AT_HOME_BROWSER`; read `/tmp/agy-at-home-browser.log` |
+| Browser fails to start (exit 1) | No display, wrong browser binary, or profile is open in another browser | Close other browsers using that profile; set `AGY_AT_HOME_DISPLAY` or `AGY_AT_HOME_BROWSER`; read `~/.cache/agy-at-home/browser.log` |
 | Account mismatch error | Signed-in account does not match `AGY_AT_HOME_ACCOUNT` | Sign in to the right account ([Sign in to Google](#sign-in-to-google)) or update `AGY_AT_HOME_ACCOUNT` |
 | Web app shows a sign-in page | Profile was never signed in, or Google session expired | Follow [Sign in to Google](#sign-in-to-google) again |
 | Exit 3 (no tools) | Connector not attached, server unreachable, or tool-call quota reached | Check `@AGY` appears in a chat and matches `AGY_AT_HOME_CONNECTOR`; run `agy-at-home doctor`; otherwise wait for quota reset |

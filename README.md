@@ -19,7 +19,7 @@
 - Follow-ups open a new chat by default and list the session's earlier question and answer files (`.agy-at-home/questions/qN.md` and `.agy-at-home/answers/qN.md`). To keep one chat open for follow-ups instead, set `AGY_AT_HOME_WINDOW` to a number of minutes.
 - The server writes every tool call to `<STATE_DIR>/activity.jsonl`. The runner tails that log and streams file reads, searches, commands and edits to your terminal or ACP client.
 - Session state is saved under `~/.cache/agy-at-home/sessions/`, so follow-ups keep working if an ACP client restarts the agent process between turns.
-- Models: `deep` ("Deeper analysis", the default), `fast` ("Everyday help") and `auto` (whatever the web app currently has selected).
+- Models: `deep` ("Deeper analysis", the default), `fast` ("Everyday help") and `auto` (the web app's "Auto" mode).
 
 ## Quick start
 

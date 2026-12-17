@@ -9,6 +9,7 @@ Needs httpx (`uv run --no-project --with httpx python tests/e2e_server.py ...`).
 """
 import base64, hashlib, json, re, secrets, sys
 
+import os
 import httpx
 
 BASE, PW, MODE = sys.argv[1].rstrip("/"), sys.argv[2], sys.argv[3]
@@ -121,6 +122,12 @@ elif MODE == "full":
     blocked("/proc/self/cwd trick is blocked", "read_file", path="/proc/self/cwd/server.py")
     blocked("~/.cloudflared is hidden", "read_file", path="~/.cloudflared/cert.pem")
     blocked("~/.config/agy-at-home (config, server.env, browser profile) is hidden", "list_files", path="~/.config/agy-at-home")
+    blocked("~/.cache/agy-at-home (agent sessions and logs) is hidden", "write_file",
+            path="~/.cache/agy-at-home/agent.log", content="x")
+    err, text = call("run_command", command="ls -A ~/.cache/agy-at-home | wc -l; ln -s /etc/passwd ~/.cache/agy-at-home/e2e-link",
+                     cwd="/tmp")
+    check("shell sees ~/.cache/agy-at-home as empty and can't leave files there",
+          text.split("\n")[1:2] == ["0"] and not os.path.lexists(os.path.expanduser("~/.cache/agy-at-home/e2e-link")))
     links = "/tmp/agy-at-home-e2e-links"
     call("run_command", command=f"rm -rf {links} && mkdir -p {links} && ln -s {REPO}/server.py {links}/p", cwd="/tmp")
     err, text = call("search", pattern="MCPServer", path=links)

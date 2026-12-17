@@ -42,11 +42,11 @@ bridge reads or clicks ("Deeper analysis", "Everyday help", "Auto", "Enter a pro
 | `gemini-inbox` | `agy-at-home-inbox` |
 | `neon_acp.py` | `agy_at_home/acp.py` and friends |
 | ACP agentInfo `gemini-neon` / "Gemini Neon" | `agy-at-home` / "AGY at Home" |
-| models `neon`, `hydrogen`, `auto` (`deep`, `fast` aliases) | `deep` ("Deeper analysis"), `fast` ("Everyday help"), `auto` (Gemini's current selection). The bridge still accepts `neon`/`hydrogen` as hidden aliases for old scripts. Default `deep`. |
+| models `neon`, `hydrogen`, `auto` (`deep`, `fast` aliases) | `deep` ("Deeper analysis"), `fast` ("Everyday help"), `auto` (the web app's "Auto" mode). The bridge still accepts `neon`/`hydrogen` as hidden aliases for old scripts. Default `deep`. |
 | ACP session ids `neon-<hex>` | `agyh-<hex>` |
 | project folder `.gemini/` (`questions/`, `answers/`, `bridge.json`, `.bridge.lock`) | `.agy-at-home/` (same contents) |
 | agent-browser session `gb-<sha1(path)[:8]>` | `agyh-<sha1(path)[:8]>` |
-| `fatypc-chrome.log` (temp dir) | `agy-at-home-browser.log` (temp dir) |
+| `fatypc-chrome.log` (temp dir) | `browser.log` in the cache folder (`~/.cache/agy-at-home`) |
 | browser profile `~/.config/fatypc/chrome-profile` | `~/.config/agy-at-home/browser-profile` |
 | connector name default `Fatypc` (typed `@Fatypc`) | `AGY at Home` (typed `@AGY`) |
 | `~/.config/neon-acp/config` | `~/.config/agy-at-home/config` |

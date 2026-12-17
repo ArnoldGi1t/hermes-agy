@@ -228,7 +228,8 @@ def doctor(live: bool = False) -> int:
             r.line("ok", f"not running yet; the bridge will start {browser} on port {config.CDP_PORT}")
             if "/snap/" in browser or os.path.realpath(browser).endswith("/snap"):
                 r.line("warn", "this is the Snap build, which can't use a profile in a hidden folder like ~/.config",
-                       "set AGY_AT_HOME_BROWSER_PROFILE to a visible folder (e.g. ~/agy-browser) or install the .deb")
+                       "set AGY_AT_HOME_BROWSER_PROFILE to a visible folder (e.g. ~/agy-at-home-browser) in "
+                       f"{config.CONFIG}, where the server finds and hides it, or install the .deb")
             headless = "--headless" in os.environ.get("AGY_AT_HOME_BROWSER_ARGS", "")
             if sys.platform.startswith("linux") and not headless and not (
                 os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY") or os.environ.get("AGY_AT_HOME_DISPLAY")

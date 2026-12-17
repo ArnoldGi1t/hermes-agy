@@ -14,7 +14,7 @@ DEFAULT_MODEL = "deep"
 MODELS = [
     {"modelId": "deep", "name": "Deeper analysis"},
     {"modelId": "fast", "name": "Fast"},
-    {"modelId": "auto", "name": "Current selection in the web app"},
+    {"modelId": "auto", "name": "Auto (the web app picks)"},
 ]
 KIND = {
     "read_file": "read",

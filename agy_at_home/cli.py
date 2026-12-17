@@ -126,6 +126,9 @@ def _cmd_ask(argv: list[str]) -> int:
         return 2
 
     cwd = str(Path(args.cwd).resolve())
+    if not Path(cwd).is_dir():
+        print(f"agy-at-home ask: {cwd} is not a folder", file=sys.stderr)
+        return 2
     last_key = hashlib.sha1(cwd.encode()).hexdigest()[:16]
     last_file = config.CLI_LAST_DIR / last_key
 
@@ -182,8 +185,7 @@ def _cmd_ask(argv: list[str]) -> int:
     if stop_reason == "cancelled":
         return 130
     if sink.exit_code == 0:
-        config.CLI_LAST_DIR.mkdir(parents=True, exist_ok=True)
-        last_file.write_text(session.id)
+        config.write_private(last_file, session.id)
     return sink.exit_code
 
 
@@ -228,19 +230,28 @@ def _cmd_server(argv: list[str]) -> int:
     sub, rest = argv[0], argv[1:]
     info = config.server_install()
     unit = info["unit"]
+    # The tunnel unit (if installed) goes with the server, as in server/run.sh.
+    tunnel = unit.removesuffix("-server") + "-tunnel"
+    units = [unit] + ([tunnel] if subprocess.run(["systemctl", "--user", "cat", tunnel],
+                                                capture_output=True).returncode == 0 else [])
     if sub == "status":
-        return subprocess.run(["systemctl", "--user", "status", "--no-pager", unit, *rest]).returncode
-    if sub in ("start", "stop", "restart"):
-        return subprocess.run(["systemctl", "--user", sub, unit, *rest]).returncode
+        return subprocess.run(["systemctl", "--user", "status", "--no-pager", *units, *rest]).returncode
+    if sub == "start":
+        return subprocess.run(["systemctl", "--user", "enable", "--now", *units]).returncode
+    if sub == "stop":
+        return subprocess.run(["systemctl", "--user", "disable", "--now", *units]).returncode
+    if sub == "restart":
+        return subprocess.run(["systemctl", "--user", "restart", *units]).returncode
     if sub == "logs":
-        return subprocess.run(["journalctl", "--user", "-u", unit, "-n", "50", "--no-pager", *rest]).returncode
+        args = [a for u in units for a in ("-u", u)]
+        return subprocess.run(["journalctl", "--user", *args, "-n", "60", "--no-pager", *rest]).returncode
     if sub == "passphrase":
         state_dir = config.server_state_dir(info)
         pfile = state_dir / "passphrase"
         if rest:
             new_pass = rest[0]
             state_dir.mkdir(parents=True, exist_ok=True)
-            fd = os.open(pfile, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            fd = os.open(pfile, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
             try:
                 os.fchmod(fd, 0o600)
                 os.write(fd, new_pass.encode("utf-8"))

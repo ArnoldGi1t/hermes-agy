@@ -43,7 +43,6 @@ import shutil
 import stat
 import subprocess
 import sys
-import tempfile
 import time
 import urllib.parse
 import urllib.request
@@ -84,6 +83,17 @@ NO_TOOLS = re.compile(
 )
 STARTUP_GRACE = 600        # a new session may take this long before its first heartbeat
 HEARTBEAT_STALE = 300      # an existing session counts as dead after this much silence
+
+
+CACHE_DIR = Path(os.environ.get("AGY_AT_HOME_CACHE")
+                 or Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "agy-at-home").expanduser()
+BROWSER_LOG = CACHE_DIR / "browser.log"
+
+
+def _browser_log() -> int:
+    """The browser's stderr log, in our private cache folder; never opened through a symlink."""
+    CACHE_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+    return os.open(BROWSER_LOG, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
 
 
 def browser_binary() -> str | None:
@@ -305,16 +315,20 @@ def ensure_browser() -> None:
         raise RuntimeError("no browser executable found (set AGY_AT_HOME_BROWSER to a Chrome/Chromium binary)")
     log("starting browser")
     PROFILE.mkdir(parents=True, exist_ok=True)
-    subprocess.Popen([binary, f"--user-data-dir={PROFILE}", "--profile-directory=Default",
-                      "--remote-debugging-address=127.0.0.1", f"--remote-debugging-port={CDP_PORT}",
-                      *BROWSER_ARGS, "about:blank"], env=_env(), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                     stderr=open(Path(tempfile.gettempdir()) / "agy-at-home-browser.log", "ab"), start_new_session=True)
+    err = _browser_log()
+    try:
+        subprocess.Popen([binary, f"--user-data-dir={PROFILE}", "--profile-directory=Default",
+                          "--remote-debugging-address=127.0.0.1", f"--remote-debugging-port={CDP_PORT}",
+                          *BROWSER_ARGS, "about:blank"], env=_env(), stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=err, start_new_session=True)
+    finally:
+        os.close(err)
     for _ in range(30):
         if cdp_up():
             return
         time.sleep(1)
     raise RuntimeError("Browser didn't come up on the debugging port (see AGY_AT_HOME_BROWSER, "
-                       "AGY_AT_HOME_BROWSER_ARGS, AGY_AT_HOME_DISPLAY; log: agy-at-home-browser.log in the temp dir)")
+                       f"AGY_AT_HOME_BROWSER_ARGS, AGY_AT_HOME_DISPLAY; log: {BROWSER_LOG})")
 
 
 def prompt_text(project: Path, qid: str, question: str, window: int) -> str:

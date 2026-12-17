@@ -31,7 +31,7 @@ AGY at Home merges `neon-acp` and `fatypc` into one repository (`Wizhill05/agy-a
 | `~/.config/fatypc/chrome-profile` | `~/.config/agy-at-home/browser-profile` |
 | `~/fatypc/state/` (`passphrase`, `oauth.json`, `activity.jsonl`) | `~/.local/state/agy-at-home/` |
 | `~/.cache/neon-acp/` (`sessions/`, `active/`, `proxy.log`) | `~/.cache/agy-at-home/` (`sessions/`, `active/`, `cli-last/`, `agent.log`) |
-| `/tmp/fatypc-chrome.log` | `/tmp/agy-at-home-browser.log` |
+| `/tmp/fatypc-chrome.log` | `~/.cache/agy-at-home/browser.log` |
 | `fatypc.service` | `agy-at-home-server.service` |
 | `fatypc-tunnel.service` | `agy-at-home-tunnel.service` |
 | `mcp-bg-<name>` | `agy-at-home-bg-<name>` |
@@ -81,9 +81,10 @@ Old entry in `~/.t3/userdata/settings.json`:
 
 ```json
 "gemini-neon": {
-  "type": "acp",
-  "commandPath": "/home/you/.local/bin/neon-acp",
-  "commandArgs": []
+  "driver": "acpRegistry",
+  "displayName": "Gemini Neon",
+  "enabled": true,
+  "config": { "source": "local", "commandPath": "/home/you/.local/bin/neon-acp", "commandArgs": [] }
 }
 ```
 
@@ -91,9 +92,10 @@ New entry (run `agy-at-home config t3` to print the exact block for your machine
 
 ```json
 "agy-at-home": {
-  "type": "acp",
-  "commandPath": "/usr/local/bin/agy-at-home",
-  "commandArgs": ["acp"]
+  "driver": "acpRegistry",
+  "displayName": "AGY at Home",
+  "enabled": true,
+  "config": { "source": "local", "commandPath": "/usr/local/bin/agy-at-home", "commandArgs": ["acp"] }
 }
 ```
 

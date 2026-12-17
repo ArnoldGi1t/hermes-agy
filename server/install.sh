@@ -19,7 +19,7 @@ if [ "${3:-}" = "--tunnel" ]; then TUNNEL="${4:?--tunnel needs a cloudflared con
 
 command -v uv >/dev/null || { echo "uv is required: https://docs.astral.sh/uv/getting-started/installation/"; exit 1; }
 command -v bwrap >/dev/null || { echo "bubblewrap is required: sudo apt install bubblewrap (or your distro's package)"; exit 1; }
-command -v systemctl >/dev/null || { echo "systemd is required for this installer; see README.md for running server.py by hand"; exit 1; }
+command -v systemctl >/dev/null || { echo "systemd is required for this installer; see docs/server.md for running server.py by hand"; exit 1; }
 
 uv sync
 

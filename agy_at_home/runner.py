@@ -75,9 +75,8 @@ class Session:
         self.run_key = ""
 
     def save(self) -> None:
-        config.SESS_DIR.mkdir(parents=True, exist_ok=True)
         payload = {k: getattr(self, k) for k in SAVED}
-        (config.SESS_DIR / f"{self.id}.json").write_text(json.dumps(payload))
+        config.write_private(config.SESS_DIR / f"{self.id}.json", json.dumps(payload))
 
     @classmethod
     def exists(cls, sid: str) -> bool:
@@ -281,9 +280,8 @@ async def run_turn(session: Session, text: str, sink: Sink) -> str:
         start = 0
 
     session.run_key = f"{os.getpid()}-{session.id}"
-    config.ACTIVE_DIR.mkdir(parents=True, exist_ok=True)
     marker = config.ACTIVE_DIR / session.run_key
-    marker.write_text(session.cwd)
+    config.write_private(marker, session.cwd)
     try:
         return await _run(session, argv, start, text, window, sink)
     finally:

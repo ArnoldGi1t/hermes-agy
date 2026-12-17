@@ -115,6 +115,25 @@ class CLITest(unittest.TestCase):
         self.assertEqual(r.stdout, "")
         self.assertIn("exit 3", r.stderr)
 
+    def test_ask_missing_folder_is_a_usage_error(self):
+        r = self.run_cli("ask", "-C", str(self.tmp / "nope"), "hello")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("is not a folder", r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
+
+    def test_cache_writes_replace_symlinks_instead_of_following_them(self):
+        cache = self.tmp / "cache"
+        (cache / "cli-last").mkdir(parents=True)
+        target = self.tmp / "victim"
+        target.write_text("keep")
+        os.symlink(target, cache / "agent.log")
+        r = self.run_cli("ask", "-C", str(self.proj), "hello")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(target.read_text(), "keep")
+        self.assertEqual(oct(cache.stat().st_mode & 0o777), "0o700")
+        for f in (cache / "cli-last").iterdir():
+            self.assertFalse(f.is_symlink())
+
     def test_config_t3_output(self):
         r = self.run_cli("config", "t3")
         self.assertEqual(r.returncode, 0, r.stderr)

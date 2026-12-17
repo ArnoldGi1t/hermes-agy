@@ -1,5 +1,5 @@
 *.pyc
-.gemini/
-.venv/
 __pycache__/
-state/
+.venv/
+.agy-at-home/
+workspace/
