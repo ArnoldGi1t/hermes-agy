@@ -14,6 +14,10 @@ import types
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+
+# Never pick up this machine's own MCP server (a sandboxed one changes the paths the model sees).
+os.environ["AGY_AT_HOME_SERVER_UNIT"] = "agyh-test-no-such-unit"
+os.environ["AGY_AT_HOME_SERVER_ENV"] = "/nonexistent/agy-at-home-test/server.env"
 from unittest import mock
 
 import agy_at_home

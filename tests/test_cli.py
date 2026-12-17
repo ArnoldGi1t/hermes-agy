@@ -9,6 +9,10 @@ import textwrap
 import unittest
 from pathlib import Path
 
+# Never pick up this machine's own MCP server (a sandboxed one changes the paths the model sees).
+os.environ["AGY_AT_HOME_SERVER_UNIT"] = "agyh-test-no-such-unit"
+os.environ["AGY_AT_HOME_SERVER_ENV"] = "/nonexistent/agy-at-home-test/server.env"
+
 CLI = Path(__file__).resolve().parent.parent / "bin" / "agy-at-home"
 
 FAKE_BRIDGE = textwrap.dedent("""\

@@ -395,7 +395,23 @@ def ensure_browser() -> None:
                        f"AGY_AT_HOME_BROWSER_ARGS, AGY_AT_HOME_DISPLAY; log: {BROWSER_LOG})")
 
 
+class OutsideSandboxError(BridgeError):
+    exit_code = 2
+
+
+def model_project_path(project: Path) -> str:
+    """The project path as the model sees it (a sandboxed server shows its folder as /workspace)."""
+    cfg = _config()
+    shown = cfg.to_model_path(str(project))
+    if shown is None:
+        raise OutsideSandboxError(
+            f"{project} is outside the folder the MCP server shares with the model ({cfg.sandbox_root()}), "
+            "so the model can't see it. Use a folder inside it, or switch the server to full access.")
+    return shown
+
+
 def prompt_text(project: Path, qid: str, question: str, window: int) -> str:
+    project = model_project_path(project)
     return f""" You're being consulted by another coding agent (Claude Code or similar) through files. The project it's asking about is on this computer at:
 {project}
 
@@ -418,7 +434,7 @@ def chat_url(account: str) -> str:
     return "https://gemini.google.com/app?authuser=" + urllib.parse.quote(account)
 
 
-def _server_install() -> dict:
+def _config():
     try:
         from agy_at_home import config
     except ImportError:
@@ -426,7 +442,11 @@ def _server_install() -> dict:
         if root not in sys.path:
             sys.path.insert(0, root)
         from agy_at_home import config
-    return config.server_install()
+    return config
+
+
+def _server_install() -> dict:
+    return _config().server_install()
 
 
 def _http_health_ok(url: str, timeout: float, *, use_proxy: bool) -> bool:
@@ -630,7 +650,7 @@ def check_account(br: Browser, account: str) -> str:
 
 
 def _find_connector_item(br: Browser, connector: str, tries: int = 4, delay: float = 0.5) -> tuple[str | None, list[str]]:
-    pat = re.compile(rf'menuitem "{re.escape(connector)}"[^\n]*?\bref=(e\d+)')
+    pat = re.compile(rf'menuitem "{re.escape(connector)}"[^\n]*?\bref=(e\d+)', re.I)   # Gemini may change the case
     items: list[str] = []
     for i in range(tries):
         snap = br.run("snapshot", "-i")
@@ -808,6 +828,7 @@ def _main(argv: list[str] | None = None) -> int:
         ap.error(f"{project} is not a folder")
     if not a.inbox_only and not a.print_prompt:
         check_mcp_server()
+        model_project_path(project)   # fail early if a sandboxed server can't show this folder
     d = project / STATE_FOLDER
     for sub in ("questions", "answers"):
         os.close(_dir(project, STATE_FOLDER, sub, create=True))

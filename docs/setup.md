@@ -107,7 +107,7 @@ Logs to check:
 | Exit 6 (connector missing) | Connector name not found in Gemini's `@` menu | Run `agy-at-home setup --from connector` or update `AGY_AT_HOME_CONNECTOR` |
 | Exit 7 (usage limit) | Gemini usage quota reached for this account/model | Wait for quota reset or try another model (`-m fast` or `-m auto`) |
 | Exit 8 (server or tunnel down) | Local MCP server or public tunnel is unreachable | Run `agy-at-home server status` and `agy-at-home doctor` |
-| Turn hangs until timeout | Connector waiting for an "Allow" click, or `agy-at-home-inbox` not on server `PATH` | Set connector tools to **Always allow**; check `agy-at-home doctor` for `agy-at-home-inbox` on server `PATH` |
+| Turn hangs until timeout | Connector waiting for an "Allow" click, or `agy-at-home-inbox` not on server `PATH` | Set the app's **Available actions** to **Allow** (Customize → Connectors → Custom apps); check `agy-at-home doctor` for `agy-at-home-inbox` on server `PATH` |
 | Works in terminal, fails in ACP client | Client has a shorter `PATH` or no `DISPLAY` | Set `AGY_AT_HOME_PATH` and `AGY_AT_HOME_DISPLAY` in `~/.config/agy-at-home/config` |
 | Passphrase rejected on connector login | Typo, or rate limit triggered | Run `agy-at-home server passphrase` to check; wait 15 minutes after repeated failures |
 
@@ -251,11 +251,13 @@ Sign in, then close the browser. Set `AGY_AT_HOME_ACCOUNT=you@gmail.com` in `~/.
 
 ### 5. Add the connector in Gemini
 
-1. Open `https://gemini.google.com/u/<n>/customize/connectors` (Customize -> Connectors, or Settings -> Connected Apps -> "Add a custom app").
-2. Click **Create custom app** and enter Server URL `https://<your-host>/mcp`.
-3. Click **Next**. On the "Authorize AGY at Home" page from your machine, enter the passphrase (`agy-at-home server passphrase`).
-4. Name it **AGY at Home** (or set `AGY_AT_HOME_CONNECTOR` to match).
-5. Set its tools to **Always allow**.
+1. Open `https://gemini.google.com/u/<n>/customize/connectors` (Customize → Connectors; Google's help also calls it Settings → Connected Apps → "Add a custom app").
+2. Click **+** (Create custom app) at the top right and enter the MCP Server URL `https://<your-host>/mcp`, then **Next**.
+3. Tick "I understand and accept…" and click **Connect**.
+4. Google asks to "Link your Google Account and … account" (named after your hostname): click **Agree and continue**.
+5. On the "Authorize AGY at Home" page from your machine, enter the passphrase (`agy-at-home server passphrase`) and click **Authorize**.
+6. "Save your custom app": name it **AGY at Home** (or set `AGY_AT_HOME_CONNECTOR` to the name you pick; case doesn't matter) and click **Connect**.
+7. Optional, for unattended runs: under **Custom apps**, open the app and set **Available actions** ("Read only" and "Write / delete") to **Allow**. Otherwise Gemini asks before tool calls and the bridge clicks "Allow once" for you.
 
 ### 6. Verify
 

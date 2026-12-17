@@ -169,10 +169,11 @@ def close_tab(session: Session) -> None:
 def evidence_paths(rec: dict) -> list[str]:
     """Absolute paths a tool call touches: path/cwd args plus absolute paths in a command."""
     a = rec.get("args") or {}
-    out = [v for k in ("path", "cwd") if isinstance(v := a.get(k), str) and v.startswith("/")]
+    sandboxed = config.sandbox_root() is not None   # there, relative paths are relative to /workspace
+    out = [v for k in ("path", "cwd") if isinstance(v := a.get(k), str) and (v.startswith("/") or sandboxed)]
     if isinstance(a.get("command"), str):
         out += ABS_PATH.findall(a["command"])
-    return [os.path.normpath(x) for x in out]
+    return [os.path.normpath(config.to_host_path(x)) for x in out]
 
 
 def under(path: str, root: str) -> bool:

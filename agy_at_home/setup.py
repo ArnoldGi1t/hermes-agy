@@ -21,7 +21,7 @@ STATE_VERSION = 1
 DEFAULT_PORT = 8791
 DEFAULT_CONNECTOR = "AGY at Home"
 DEFAULT_URL_PREFIX = "https://gemini.google.com"
-HEALTH_TIMEOUT_SECONDS = 60
+HEALTH_TIMEOUT_SECONDS = 180   # a brand-new tunnel hostname can take a couple of minutes to resolve
 POLL_INTERVAL_SECONDS = 2.0
 
 
@@ -783,17 +783,19 @@ def run_server(ctx: SetupContext) -> None:
             raise RuntimeError("local server health check failed")
 
         pub_health = f"{public_url.rstrip('/')}/health"
-        ok_pub, code, body = _wait_health(pub_health, proxy=True, timeout_s=ctx.health_timeout, poll_s=ctx.poll_interval)
-        if ok_pub:
-            ok_line(f"Public URL healthy ({pub_health})")
-            break
-        fail_line(
-            f"Public URL did not answer at {pub_health} ({code or body})",
-            "Check that your tunnel or reverse proxy is running and DNS has propagated.",
-        )
-        _show_server_journal(20)
-        if not ctx.confirm("Retry health check?", default=True, safe_for_yes=False):
-            raise RuntimeError("public URL health check failed")
+        while True:   # the server is fine at this point; only the public route is retried
+            ok_pub, code, body = _wait_health(pub_health, proxy=True, timeout_s=ctx.health_timeout,
+                                              poll_s=ctx.poll_interval)
+            if ok_pub:
+                ok_line(f"Public URL healthy ({pub_health})")
+                break
+            fail_line(
+                f"Public URL did not answer at {pub_health} ({code or body})",
+                "Check that your tunnel or reverse proxy is running and DNS has propagated.",
+            )
+            if not ctx.confirm("Retry the public URL check?", default=True, safe_for_yes=False):
+                raise RuntimeError("public URL health check failed")
+        break
 
     # Offer loginctl enable-linger so the server survives logout / reboot.
     user = os.environ.get("USER", "")
@@ -970,21 +972,35 @@ def format_connector_box(account: str, url_prefix: str, mcp_url: str, passphrase
     prefix = (url_prefix or DEFAULT_URL_PREFIX).rstrip("/")
     lines = [
         f"Add the connector in Gemini (account: {account})",
-        f"  1. Open: {prefix}/customize/connectors   (Customize → Connectors)",
-        '     (or Settings → Connected Apps → "Add a custom app")',
-        '  2. Click "Create custom app"',
-        f"  3. Server URL:  {mcp_url}",
-        '  4. Click Next. A page "Authorize AGY at Home" from your machine opens.',
+        f"  1. Open: {prefix}/customize/connectors",
+        '  2. Click "+" (Create custom app) at the top right',
+        f"  3. MCP Server URL:  {mcp_url}",
+        '     then click "Next"',
+        '  4. Tick "I understand and accept…", then click "Connect"',
+        '  5. Google asks "Link your Google Account and … account": click "Agree and continue"',
+        '  6. A page "Authorize AGY at Home" from your machine opens.',
         f"     Passphrase:  {passphrase}",
-        f"  5. Name it:  {connector_name}",
-        '  6. Set its tools to "Always allow"',
+        '     then click "Authorize"',
+        f'  7. "Save your custom app": App name:  {connector_name}',
+        '     then click "Connect"',
     ]
     return _render_box(lines)
 
 
+def format_permissions_hint(url_prefix: str, connector_name: str) -> str:
+    prefix = (url_prefix or DEFAULT_URL_PREFIX).rstrip("/")
+    return _render_box([
+        "Last step: let it work without asking before every tool call",
+        f"  1. Open: {prefix}/customize/connectors",
+        f'  2. Under "Custom apps", click "{connector_name}"',
+        '  3. Under "Available actions", set "Read only" and "Write / delete" to "Allow"',
+    ])
+
+
 def _open_url_in_bridge_browser(url: str) -> bool:
     from agy_at_home import bridge
-    cmd = [*config.AGENT_BROWSER, "--session", "agyh-setup", "--cdp", str(config.CDP_PORT), "open", url]
+    # A new tab: "open" would navigate whatever tab is active, which may be one the user is working in.
+    cmd = [*config.AGENT_BROWSER, "--session", "agyh-setup", "--cdp", str(config.CDP_PORT), "tab", "new", url]
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=30, env=bridge._env())
         return r.returncode == 0
@@ -1066,7 +1082,9 @@ def run_connector(ctx: SetupContext) -> None:
         if cur_clients - initial_clients:
             print()
             ok_line("Gemini connected to your server")
-            ctx.wait_enter(f'Finish in Gemini (name it "{connector_name}", set tools to "Always allow"), then press Enter... ')
+            print()
+            print(format_permissions_hint(url_prefix, connector_name))
+            ctx.wait_enter('Press Enter once the app is saved (and, if you like, set to "Allow")... ')
             break
         elapsed = int(time.monotonic() - start)
         if sys.stdout.isatty():
@@ -1097,7 +1115,8 @@ def run_live_test(ctx: SetupContext) -> None:
             break
         fail_line(
             "Live test failed.",
-            'If Gemini asked for permission ("Allow once"), set the connector\'s tools to "Always allow" in Gemini.',
+            'If Gemini kept asking for permission, set the app\'s "Available actions" to "Allow" '
+            '(Customize → Connectors → Custom apps → the app).',
         )
         if not ctx.confirm("Retry live test?", default=True, safe_for_yes=False):
             raise RuntimeError("live test failed")

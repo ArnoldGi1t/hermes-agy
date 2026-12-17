@@ -13,6 +13,10 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+
+# Never pick up this machine's own MCP server (a sandboxed one changes the paths the model sees).
+os.environ["AGY_AT_HOME_SERVER_UNIT"] = "agyh-test-no-such-unit"
+os.environ["AGY_AT_HOME_SERVER_ENV"] = "/nonexistent/agy-at-home-test/server.env"
 from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -26,6 +30,8 @@ from agy_at_home import bridge, runner  # noqa: E402
 
 def _clean_env(**extra: str) -> dict[str, str]:
     env = {k: v for k, v in os.environ.items() if not k.startswith("AGY_AT_HOME_")}
+    env.update(AGY_AT_HOME_SERVER_UNIT="agyh-test-no-such-unit",
+               AGY_AT_HOME_SERVER_ENV="/nonexistent/agy-at-home-test/server.env")
     env.update(extra)
     return env
 

@@ -133,6 +133,45 @@ def debug(msg: str) -> None:
         pass
 
 
+SANDBOX_PATH = "/workspace"   # where a sandboxed server shows its folder to the model (server.py)
+_SANDBOX_ROOT: list = []
+
+
+def sandbox_root() -> str | None:
+    """The host folder a sandboxed server exposes as /workspace, or None for a full-access server."""
+    if not _SANDBOX_ROOT:
+        env = server_install().get("env", {})
+        ws = env.get("WORKSPACE")
+        _SANDBOX_ROOT.append(None if env.get("ACCESS") == "full" or not ws
+                             else os.path.realpath(os.path.expanduser(ws)))
+    return _SANDBOX_ROOT[0]
+
+
+def to_model_path(host: str) -> str | None:
+    """How the model sees a host path: unchanged in full mode, /workspace/... in a sandbox, None if hidden."""
+    root = sandbox_root()
+    if root is None:
+        return host
+    host = os.path.realpath(host)
+    if host == root:
+        return SANDBOX_PATH
+    if host.startswith(root + "/"):
+        return SANDBOX_PATH + host[len(root):]
+    return None
+
+
+def to_host_path(path: str) -> str:
+    """The host path for a path the model used (/workspace/... or relative in a sandbox)."""
+    root = sandbox_root()
+    if root is None:
+        return path
+    if path == SANDBOX_PATH or path.startswith(SANDBOX_PATH + "/"):
+        return root + path[len(SANDBOX_PATH):]
+    if not path.startswith("/"):
+        return os.path.join(root, path)
+    return path
+
+
 def server_install() -> dict:
     """Locate the MCP server through its systemd user unit: folder, env file, settings.
 

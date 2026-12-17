@@ -118,7 +118,7 @@ This server works with any chat app that supports custom remote MCP connectors w
 2. The app opens a login page ("Authorize AGY at Home") served by your machine. Enter the passphrase.
 3. Give the connector a name. If you also use the AGY at Home bridge, name it **AGY at Home** (the bridge types `@AGY` by default; override with `AGY_AT_HOME_CONNECTOR`).
 
-**Gemini web app:** open `https://gemini.google.com/app`, go to Settings -> Connectors (also at `gemini.google.com/u/<n>/customize/connectors`), and add a custom connector with the MCP URL. Set its tools to **Always allow** if you want unattended runs.
+**Gemini web app:** `agy-at-home setup` shows each screen. By hand: open `gemini.google.com/u/<n>/customize/connectors`, click **+** (Create custom app), enter the MCP URL, accept, link the account, enter the passphrase on the "Authorize AGY at Home" page, and name the app. For unattended runs, open the app under **Custom apps** and set **Available actions** ("Read only" and "Write / delete") to **Allow**.
 
 ## Configuration
 
