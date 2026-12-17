@@ -19,23 +19,100 @@ import shutil
 import signal
 import sys
 import subprocess
+import urllib.error
 import urllib.request
 import uuid
 import hashlib
 from pathlib import Path
 
+VERSION = "0.2.0"
+DOCS = "https://github.com/Wizhill05/neon-acp/blob/main/docs/setup.md"
+CONFIG = Path(os.environ.get("NEON_ACP_CONFIG")
+              or Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "neon-acp/config")
+
+
+def read_env_file(path: Path) -> dict[str, str]:
+    """KEY=VALUE lines, shell style: '#' comments, an optional 'export ', optional quotes, ~ and $VARS."""
+    out: dict[str, str] = {}
+    try:
+        text = Path(path).expanduser().read_text()
+    except OSError:
+        return out
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith("export "):
+            line = line[7:].lstrip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = (x.strip() for x in line.split("=", 1))
+        if len(v) >= 2 and v[0] == v[-1] and v[0] in "'\"":
+            v = v[1:-1]
+        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k):
+            out[k] = os.path.expandvars(":".join(os.path.expanduser(x) for x in v.split(":")))
+    return out
+
+
+# The config file fills in whatever the environment doesn't set, and everything in it (the GEMINI_*
+# bridge settings too) is passed on to ask-gemini, so no wrapper script is needed. NEON_ACP_PATH is
+# put in front of PATH: ACP clients started from a desktop launcher often have a PATH that can't
+# find ask-gemini or agent-browser.
+for _k, _v in read_env_file(CONFIG).items():
+    os.environ.setdefault(_k, _v)
+if os.environ.get("NEON_ACP_PATH"):
+    os.environ["PATH"] = os.environ["NEON_ACP_PATH"] + os.pathsep + os.environ.get("PATH", "")
+
 ASK = os.environ.get("NEON_ACP_ASK") or shutil.which("ask-gemini") or "/usr/local/bin/ask-gemini"
-
-
-# fatypc writes STATE_DIR/activity.jsonl; STATE_DIR defaults to <fatypc checkout>/state.
-ACTIVITY = Path(os.environ.get("NEON_ACP_ACTIVITY") or Path.home() / "fatypc/state/activity.jsonl")
 TIMEOUT = os.environ.get("NEON_ACP_TIMEOUT", "3600")
 WINDOW = os.environ.get("NEON_ACP_WINDOW", "0")
-BROWSER = os.environ.get("NEON_ACP_BROWSER", "agent-browser")
+BROWSER = (os.environ.get("NEON_ACP_BROWSER") or os.environ.get("GEMINI_AGENT_BROWSER") or "agent-browser").split()
 CDP_PORT = os.environ.get("NEON_ACP_CDP_PORT") or os.environ.get("GEMINI_CDP_PORT") or "9226"
 STATE_DIR = Path(os.environ.get("NEON_ACP_STATE", str(Path.home() / ".cache/neon-acp")))
 SESS_DIR = STATE_DIR / "sessions"
 ACTIVE_DIR = Path(os.environ.get("NEON_ACP_ACTIVE", str(Path.home() / ".cache/neon-acp/active")))
+
+
+def fatypc_install() -> dict:
+    """Locate the fatypc server through its systemd user unit: checkout folder, env file, settings.
+
+    NEON_ACP_FATYPC_UNIT names the unit (default fatypc); NEON_ACP_FATYPC_DIR overrides the folder.
+    """
+    unit = os.environ.get("NEON_ACP_FATYPC_UNIT", "fatypc")
+    info = {"unit": unit, "unit_found": False, "dir": None, "env_file": None}
+    try:
+        r = subprocess.run(["systemctl", "--user", "show", unit, "-p", "LoadState",
+                            "-p", "WorkingDirectory", "-p", "EnvironmentFiles"],
+                           capture_output=True, text=True, timeout=5)
+        props = dict(line.split("=", 1) for line in r.stdout.splitlines() if "=" in line)
+        if props.get("LoadState") == "loaded":
+            info["unit_found"] = True
+            info["dir"] = props.get("WorkingDirectory") or None
+            if props.get("EnvironmentFiles"):
+                info["env_file"] = props["EnvironmentFiles"].split()[0]
+    except (OSError, subprocess.SubprocessError):
+        pass
+    if os.environ.get("NEON_ACP_FATYPC_DIR"):
+        info["dir"] = os.path.expanduser(os.environ["NEON_ACP_FATYPC_DIR"])
+    info["dir"] = info["dir"] or str(Path.home() / "fatypc")
+    conf = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    info["env_file"] = info["env_file"] or str(conf / "fatypc/env")
+    info["env"] = read_env_file(Path(info["env_file"]))
+    return info
+
+
+_activity: Path | None = None
+
+
+def activity_path() -> Path:
+    """fatypc's activity log: $NEON_ACP_ACTIVITY, else <fatypc's STATE_DIR>/activity.jsonl."""
+    global _activity
+    if _activity is None:
+        if os.environ.get("NEON_ACP_ACTIVITY"):
+            _activity = Path(os.path.expanduser(os.environ["NEON_ACP_ACTIVITY"]))
+        else:
+            f = fatypc_install()
+            # STATE_DIR defaults to <checkout>/state; an absolute STATE_DIR wins the join.
+            _activity = Path(f["dir"]) / (f["env"].get("STATE_DIR") or "state") / "activity.jsonl"
+    return _activity
 MODELS = [
     {"modelId": "neon", "name": "Gemini Neon (Deeper analysis)"},
     {"modelId": "hydrogen", "name": "Gemini Hydrogen (Fast)"},
@@ -158,7 +235,7 @@ def close_tab(s: dict) -> None:
     # No chat id yet (failed or cancelled early): close ask-gemini's pinned tab for this folder.
     session = "gb-" + hashlib.sha1(str(Path(s["cwd"]).resolve()).encode()).hexdigest()[:8]
     try:
-        subprocess.run([BROWSER, "--session", session, "--cdp", CDP_PORT, "--pin-tab", "tab", "close"],
+        subprocess.run([*BROWSER, "--session", session, "--cdp", CDP_PORT, "--pin-tab", "tab", "close"],
                        capture_output=True, timeout=30, cwd="/tmp", env=env)
         debug(f"closed pinned tab of {session}")
     except (OSError, subprocess.SubprocessError) as e:
@@ -244,11 +321,11 @@ async def tail_activity(sid: str, start: int, stop: asyncio.Event) -> None:
     me, cwd = sessions[sid]["run_key"], sessions[sid]["cwd"]
     while True:
         try:
-            size = ACTIVITY.stat().st_size
+            size = activity_path().stat().st_size
             if size < pos:  # rotated
                 pos = 0
             if size > pos:
-                with open(ACTIVITY, "rb") as f:
+                with open(activity_path(), "rb") as f:
                     f.seek(pos)
                     chunk = f.read()
                 cut = chunk.rfind(b"\n") + 1
@@ -299,7 +376,7 @@ async def run_prompt(sid: str, text: str) -> str:
     if not s["started"] or WINDOW == "0":
         argv.append("--new")
     try:
-        start = ACTIVITY.stat().st_size
+        start = activity_path().stat().st_size
     except FileNotFoundError:
         start = 0
     s["run_key"] = f"{os.getpid()}-{sid}"
@@ -367,7 +444,7 @@ async def _run(sid: str, s: dict, argv: list, start: int, text: str) -> str:
     else:
         hint = EXIT_HINTS.get(code, "error")
         await text_update(sid, "agent_message_chunk",
-                          f"ask-gemini failed (exit {code}: {hint}).\n\n```\n" + "\n".join(err_tail) + "\n```"
+                          f"ask-gemini failed (exit {code}: {hint}). Run `neon-acp doctor` in a terminal to check the setup.\n\n```\n" + "\n".join(err_tail) + "\n```"
                           + (f"\n\n{answer.strip()}" if answer.strip() else ""))
     return "end_turn"
 
@@ -390,7 +467,7 @@ async def handle(msg: dict) -> None:
                                                "promptCapabilities": {"image": False, "audio": False,
                                                                       "embeddedContext": True}},
                          "authMethods": [],
-                         "agentInfo": {"name": "gemini-neon", "title": "Gemini Neon", "version": "0.1.0"}})
+                         "agentInfo": {"name": "gemini-neon", "title": "Gemini Neon", "version": VERSION}})
         elif method == "authenticate":
             await reply({})
         elif method == "session/new":
@@ -437,6 +514,324 @@ async def handle(msg: dict) -> None:
         await reply(error={"code": -32603, "message": f"{type(e).__name__}: {e}"})
 
 
+# ---------------------------------------------------------------- setup check and client config
+
+
+class Report:
+    """Collects doctor results; prints one line per check, with a fix under each problem."""
+
+    def __init__(self) -> None:
+        self.fails = self.warns = 0
+        color = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+        self.tags = {k: (f"\033[{c}m{t}\033[0m" if color else t) for k, (c, t) in
+                     {"ok": ("32", "  ok  "), "warn": ("33", " warn "), "fail": ("31", " FAIL "),
+                      "info": ("2", "  --  ")}.items()}
+
+    def section(self, name: str) -> None:
+        print(f"\n{name}")
+
+    def line(self, kind: str, msg: str, fix: str = "") -> None:
+        self.fails += kind == "fail"
+        self.warns += kind == "warn"
+        print(f"  [{self.tags[kind]}] {msg}")
+        for i, part in enumerate(fix.splitlines()):
+            print(f"           {'fix: ' if i == 0 else '     '}{part}")
+
+
+def _get(url: str, proxy: bool = False, timeout: float = 5) -> tuple[int, str]:
+    opener = urllib.request.build_opener(*([] if proxy else [urllib.request.ProxyHandler({})]))
+    try:
+        with opener.open(url, timeout=timeout) as r:
+            return r.status, r.read(2000).decode(errors="replace")
+    except urllib.error.HTTPError as e:
+        return e.code, ""
+    except (OSError, ValueError) as e:
+        return 0, str(getattr(e, "reason", e))
+
+
+def _self_path() -> str:
+    return os.path.realpath(sys.argv[0])
+
+
+def chrome_binary() -> str | None:
+    """The browser ask-gemini starts when nothing answers on the debugging port (same lookup order)."""
+    if os.environ.get("GEMINI_CHROME"):
+        return shutil.which(os.environ["GEMINI_CHROME"]) or os.environ["GEMINI_CHROME"]
+    return next((p for n in ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser")
+                 if (p := shutil.which(n))), None)
+
+
+def doctor(live: bool = False) -> int:
+    r = Report()
+    print(f"neon-acp {VERSION} setup check   (guide: {DOCS})")
+
+    r.section("neon-acp")
+    r.line("ok", f"python {sys.version.split()[0]}, running {_self_path()}")
+    if CONFIG.exists():
+        r.line("ok", f"config file {CONFIG}")
+    else:
+        r.line("info", f"no config file at {CONFIG} (optional; install.sh creates one from config.example)")
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        r.line("ok", f"state folder {STATE_DIR}")
+    except OSError as e:
+        r.line("fail", f"can't create the state folder {STATE_DIR}: {e}", "set NEON_ACP_STATE to a writable folder")
+
+    r.section("fatypc server (Gemini's hands on this machine)")
+    f = fatypc_install()
+    env = f["env"]
+    port = env.get("PORT", "8791")
+    code, body = _get(f"http://127.0.0.1:{port}/health")
+    healthy = code == 200
+    if f["unit_found"]:
+        state = subprocess.run(["systemctl", "--user", "is-active", f["unit"]], capture_output=True, text=True).stdout.strip()
+        if state == "active":
+            r.line("ok", f"{f['unit']}.service is running from {f['dir']}")
+        else:
+            r.line("fail", f"{f['unit']}.service is {state or 'not running'}",
+                   f"systemctl --user restart {f['unit']}; journalctl --user -u {f['unit']} -n 50")
+    elif healthy:
+        r.line("warn", f"a server answers on port {port}, but there's no {f['unit']}.service unit to find its folder",
+               "set NEON_ACP_FATYPC_UNIT to its unit name, or NEON_ACP_FATYPC_DIR to its folder, in the config file")
+    else:
+        r.line("fail", f"fatypc isn't installed (no {f['unit']}.service unit)",
+               f"install it: {DOCS}#2-the-fatypc-server\n"
+               "running it another way? set NEON_ACP_FATYPC_UNIT (unit name) or NEON_ACP_FATYPC_DIR (its folder)")
+    if not env:
+        r.line("warn", f"can't read fatypc's settings file {f['env_file']}",
+               "fatypc's install.sh writes it; without it neon-acp assumes port 8791 and <folder>/state")
+    if healthy:
+        r.line("ok", f"answers on http://127.0.0.1:{port}/health")
+    else:
+        r.line("fail", f"nothing answers on http://127.0.0.1:{port}/health ({code or body})",
+               "start the server (see above) and check PORT in its settings file")
+    url = env.get("PUBLIC_URL", "").rstrip("/")
+    if not url:
+        r.line("warn", "PUBLIC_URL isn't set in fatypc's settings, so the public URL wasn't checked")
+    else:
+        code, body = _get(f"{url}/health", proxy=True, timeout=10)
+        if code == 200:
+            r.line("ok", f"public URL {url} reaches it (the Gemini connector URL is {url}/mcp)")
+        else:
+            r.line("warn", f"{url}/health didn't answer from here ({code or body})",
+                   "Gemini connects from Google's servers, so this URL must work from the internet.\n"
+                   f"check your tunnel: {DOCS}#public-url")
+    if env.get("ACCESS") != "full" and env.get("WORKSPACE"):
+        r.line("warn", f"sandboxed mode: Gemini only sees {env['WORKSPACE']}",
+               "open Neon threads in folders under it; neon-acp is mostly tested with ACCESS=full")
+    inbox = shutil.which("gemini-inbox", path=env["PATH"]) if env.get("PATH") else shutil.which("gemini-inbox")
+    if inbox:
+        r.line("ok", f"gemini-inbox is on the PATH fatypc gives Gemini ({inbox})" if env.get("PATH") else
+               f"gemini-inbox is on your PATH ({inbox}); fatypc's own PATH couldn't be read")
+    else:
+        r.line("fail", "gemini-inbox isn't on the PATH fatypc gives Gemini's commands",
+               f"install the bridge (step 4 of the guide), or add its folder to PATH= in {f['env_file']}\n"
+               f"and run: systemctl --user restart {f['unit']}")
+    log = activity_path()
+    server_py = Path(f["dir"]) / "server.py"
+    try:
+        patched = "activity.jsonl" in server_py.read_text()
+    except OSError:
+        patched = None
+    if patched:
+        r.line("ok", "activity log is on (tool calls will show as rows)")
+    elif patched is None:
+        r.line("warn", f"can't read {server_py} to check the activity-log patch",
+               "set NEON_ACP_FATYPC_DIR to the fatypc folder, or NEON_ACP_ACTIVITY to the log file")
+    else:
+        r.line("warn", "fatypc doesn't write an activity log, so threads show no tool rows",
+               f"cd {f['dir']} && git apply {Path(_self_path()).parent}/fatypc-activity-log.patch"
+               f" && systemctl --user restart {f['unit']}\n(the patch file is in the neon-acp repo)")
+    if log.exists():
+        r.line("ok", f"activity log {log}")
+    elif patched:
+        r.line("info", f"activity log {log} appears after Gemini's first tool call")
+
+    r.section("Bridge (drives the Gemini web app)")
+    ask = shutil.which(ASK) or (ASK if os.access(ASK, os.X_OK) else None)
+    if not ask:
+        r.line("fail", f"ask-gemini not found ({ASK})",
+               f"cd {f['dir']}/bridge && ./install.sh     (or set NEON_ACP_ASK to its path)")
+    else:
+        try:
+            out = subprocess.run([ask, "--help"], capture_output=True, text=True, timeout=30).stdout
+        except (OSError, subprocess.SubprocessError) as e:
+            out = ""
+            r.line("fail", f"{ask} --help failed: {e}")
+        if out:
+            if "--task" in out and "--window" in out:
+                r.line("ok", f"ask-gemini {ask}")
+            else:
+                r.line("fail", f"{ask} is too old (no --task/--window options)",
+                       f"cd {f['dir']} && git pull && (cd bridge && ./install.sh)")
+    ab = shutil.which(BROWSER[0])
+    if ab:
+        ver = subprocess.run([ab, "--version"], capture_output=True, text=True, timeout=30).stdout.strip()
+        r.line("ok", f"agent-browser {ver} ({ab})")
+    else:
+        r.line("fail", f"{BROWSER[0]} not found on PATH",
+               "npm install -g agent-browser   (needs Node.js 18+)\n"
+               "installed but the ACP client can't see it? add its folder to NEON_ACP_PATH in the config file")
+    r.line("info", f"connector name: {os.environ.get('GEMINI_APP_NAME', 'Fatypc')} (GEMINI_APP_NAME; must match Gemini's @ menu)")
+    acct = os.environ.get("GEMINI_ACCOUNT")
+    r.line("info", f"Google account: {acct}" if acct else
+           "Google account: the browser's default (set GEMINI_ACCOUNT if the profile has several)")
+
+    r.section("Browser (a Chromium-based browser ask-gemini controls over CDP)")
+    code, body = _get(f"http://127.0.0.1:{CDP_PORT}/json/version", timeout=2)
+    if code == 200:
+        try:
+            name = json.loads(body).get("Browser", "a browser")
+        except ValueError:
+            name = "a browser"
+        r.line("ok", f"{name} is listening on debugging port {CDP_PORT}; ask-gemini will use it")
+    else:
+        chrome = chrome_binary()
+        profile = Path(os.environ.get("GEMINI_CHROME_PROFILE") or Path.home() / ".config/fatypc/chrome-profile")
+        if not chrome:
+            r.line("fail", "no Chrome or Chromium found, and nothing listens on debugging port " + CDP_PORT,
+                   "install Google Chrome or Chromium, or set GEMINI_CHROME to a Chromium-based browser\n"
+                   f"(Brave, Edge, Vivaldi). Firefox and Safari don't work. See {DOCS}#3-the-browser")
+        else:
+            r.line("ok", f"not running yet; ask-gemini will start {chrome} on port {CDP_PORT}")
+            if "/snap/" in chrome or os.path.realpath(chrome).endswith("/snap"):
+                r.line("warn", "this is the Snap build, which can't use a profile in a hidden folder like ~/.config",
+                       "set GEMINI_CHROME_PROFILE to a visible folder (e.g. ~/gemini-chrome) or install the .deb")
+            headless = "--headless" in os.environ.get("GEMINI_CHROME_ARGS", "")
+            if sys.platform.startswith("linux") and not headless and not (
+                    os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY") or os.environ.get("GEMINI_DISPLAY")):
+                r.line("fail", "no display for Chrome (DISPLAY, WAYLAND_DISPLAY and GEMINI_DISPLAY are unset)",
+                       f"on a server, run a virtual display and set GEMINI_DISPLAY: {DOCS}#headless-server")
+            if profile.exists():
+                r.line("ok", f"profile {profile} exists (whether it's signed in is checked by: neon-acp doctor --live)")
+            else:
+                r.line("warn", f"profile {profile} doesn't exist yet, so Chrome isn't signed in to Google",
+                       f"sign in once: {DOCS}#sign-in-to-google")
+    r.line("info", "this check runs with your terminal's environment; the ACP client's may differ (PATH, DISPLAY)")
+
+    r.section("ACP client")
+    me = _self_path()
+    t3 = Path.home() / ".t3/userdata/settings.json"
+    zed = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "zed/settings.json"
+    found = False
+    if t3.exists():
+        try:
+            inst = json.loads(t3.read_text()).get("providerInstances") or {}
+        except (OSError, ValueError):
+            inst = {}
+        hits = [k for k, v in inst.items() if isinstance(v, dict) and (cp := (v.get("config") or {}).get("commandPath"))
+                and (os.path.realpath(os.path.expanduser(cp)) == me or "neon-acp" in cp)]
+        if hits:
+            found = True
+            r.line("ok", f"T3 Code provider {', '.join(hits)} runs neon-acp")
+        else:
+            r.line("warn", "T3 Code is installed but no provider runs neon-acp", "neon-acp config t3")
+    if zed.exists():
+        if "neon-acp" in zed.read_text(errors="replace"):
+            found = True
+            r.line("ok", "Zed settings mention neon-acp")
+        else:
+            r.line("info", "Zed is installed; to use neon-acp there: neon-acp config zed")
+    if not found and not t3.exists():
+        r.line("info", "register neon-acp with your ACP client: neon-acp config")
+
+    if live:
+        r.section("Live test (opens Gemini, asks for one word, closes the tab)")
+        live_test(r, ask)
+
+    print()
+    if r.fails:
+        print(f"{r.fails} problem(s), {r.warns} warning(s). Fix the FAIL lines first, then run neon-acp doctor again.")
+    elif r.warns:
+        print(f"No blocking problems, {r.warns} warning(s)." + ("" if live else " Next: neon-acp doctor --live"))
+    else:
+        print("All checks passed." + ("" if live else " Next: neon-acp doctor --live"))
+    return 1 if r.fails else 0
+
+
+def live_test(r: Report, ask: str | None) -> None:
+    if not ask:
+        r.line("fail", "skipped: ask-gemini not found")
+        return
+    import tempfile
+    with tempfile.TemporaryDirectory(prefix="neon-acp-check-") as d:
+        s = {"cwd": d, "chat": None}
+        argv = [ask, "-C", d, "--model", "hydrogen", "--new", "--window", "0", "--timeout", "300"]
+        print(f"           $ {' '.join(argv)}")
+        try:
+            p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                 text=True, cwd=d)
+            p.stdin.write("Connectivity test from neon-acp. Don't read or change any files; just hand in the single word OK.")
+            p.stdin.close()
+            for line in p.stderr:
+                print(f"           | {line.rstrip()}")
+                m = re.search(r"chat: (\S+)", line)
+                if m and "/app/" in m.group(1):
+                    s["chat"] = m.group(1)
+            answer = p.stdout.read().strip()
+            code = p.wait()
+        except (OSError, subprocess.SubprocessError) as e:
+            r.line("fail", f"couldn't run ask-gemini: {e}")
+            return
+        finally:
+            close_tab(s)
+        if code == 0:
+            r.line("ok", f"Gemini answered {answer[:60]!r} through the connector" + (f" ({s['chat']})" if s["chat"] else ""))
+        else:
+            r.line("fail", f"ask-gemini exited {code} ({EXIT_HINTS.get(code, 'error')})",
+                   f"read the lines above, then the troubleshooting table: {DOCS}#troubleshooting")
+
+
+def print_config(client: str) -> int:
+    cmd = _self_path()
+    t3 = {"gemini-neon": {"driver": "acpRegistry", "displayName": "Gemini Neon", "enabled": True,
+                          "config": {"source": "local", "commandPath": cmd, "commandArgs": []}}}
+    zed = {"Gemini Neon": {"type": "custom", "command": cmd, "args": [], "env": {}}}
+    blocks = {
+        "t3": ("T3 Code: add under \"providerInstances\" in ~/.t3/userdata/settings.json, then restart T3 Code", t3),
+        "zed": ("Zed: add under \"agent_servers\" in ~/.config/zed/settings.json", zed),
+    }
+    if client not in (*blocks, "all"):
+        print(f"unknown client {client!r}; choose t3, zed or all", file=sys.stderr)
+        return 2
+    for name, (title, obj) in blocks.items():
+        if client in (name, "all"):
+            body = json.dumps(obj, indent=2)
+            print(f"{title}:\n\n{body[2:-2]}\n")   # the entry itself, ready to paste inside the object
+    if client == "all":
+        print(f"Any other ACP client: run {cmd} with no arguments over stdio.")
+    return 0
+
+
+USAGE = f"""neon-acp {VERSION}: run the Gemini web app as an ACP agent (via fatypc's ask-gemini).
+
+  neon-acp                 speak ACP over stdin/stdout (what your ACP client runs)
+  neon-acp doctor          check every part of the setup and say how to fix what's missing
+  neon-acp doctor --live   ...and send Gemini a one-word test question
+  neon-acp config [t3|zed] print the snippet that registers neon-acp with your client
+
+Settings: {CONFIG} (KEY=VALUE lines; see config.example). Guide: {DOCS}
+"""
+
+
+def cli(argv: list[str]) -> int:
+    cmd = argv[0] if argv else ""
+    if cmd in ("", "acp", "--acp"):
+        if sys.stdin.isatty():
+            print(USAGE + "\n(neon-acp waits for an ACP client on stdin; press Ctrl-C to quit.)", file=sys.stderr)
+        asyncio.run(main())
+        return 0
+    if cmd == "doctor":
+        return doctor(live="--live" in argv[1:])
+    if cmd == "config":
+        return print_config(argv[1] if len(argv) > 1 else "all")
+    if cmd in ("-V", "--version", "version"):
+        print(f"neon-acp {VERSION}")
+        return 0
+    print(USAGE, file=sys.stdout if cmd in ("-h", "--help", "help") else sys.stderr)
+    return 0 if cmd in ("-h", "--help", "help") else 2
+
+
 async def main() -> None:
     loop = asyncio.get_running_loop()
     reader = asyncio.StreamReader(limit=64 * 1024 * 1024)
@@ -461,4 +856,4 @@ async def main() -> None:
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    sys.exit(cli(sys.argv[1:]))

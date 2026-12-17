@@ -17,58 +17,34 @@ ACP client (T3 Code)  ──stdio/JSON-RPC──▶  neon_acp.py  ──runs─�
 - Each prompt runs `ask-gemini` once in the session's folder. It opens a new Gemini chat in Chrome, and neon-acp closes that tab when the turn ends (answered, failed or cancelled), so tabs don't pile up.
 - Follow-ups open a new chat too, and the prompt lists the session's earlier question and answer files (`.gemini/questions/qN.md`, `.gemini/answers/qN.md`, up to the last 6). Gemini reads them for context. To keep one chat open for follow-ups instead, set `NEON_ACP_WINDOW` (see [Configuration](#configuration)).
 - `ask-gemini`'s progress lines appear as reasoning. The answer appears as the reply, with the Gemini chat link at the end.
-- With the small [fatypc patch](fatypc-activity-log.patch), the fatypc server logs every tool call, and neon-acp shows them as tool rows: commands, file reads, searches, and edits as diffs. Each call is matched to a session by the paths it touches, so two threads in different folders don't see each other's calls.
+- With the small [fatypc patch](fatypc-activity-log.patch) ([setup step 5](docs/setup.md#5-tool-rows-recommended)), the fatypc server logs every tool call, and neon-acp shows them as tool rows: commands, file reads, searches, and edits as diffs. Each call is matched to a session by the paths it touches, so two threads in different folders don't see each other's calls.
 - Session state is saved to disk, so follow-ups still work when the client restarts the agent process between turns (T3 Code does this). The agent supports `session/load`.
 - Cancelling a turn kills `ask-gemini` and closes its tab.
 - Models: `neon` (Deeper analysis, the default), `hydrogen` (Fast) and `auto` (whatever the Gemini UI has selected).
 
-## Requirements
+## Setup
 
-- A working fatypc setup: the [fatypc](https://github.com/Wizhill05/fatypc) MCP server running and added as a connector in the Gemini web app, plus its [bridge](https://github.com/Wizhill05/fatypc#the-gemini-bridge) (`ask-gemini` and `gemini-inbox` on `PATH`, agent-browser, and a Chrome signed in to Google). Check that `echo "say hi" | ask-gemini -C /tmp --new --window 0` prints an answer before you start.
-- Python 3.10 or newer. neon-acp uses only the standard library.
-- An ACP client that can launch a local agent command. Tested with T3 Code.
+neon-acp is the last of four pieces. A new install needs all of them:
 
-## Install
+1. **[fatypc](https://github.com/Wizhill05/fatypc)**, an MCP server that gives Gemini file and shell tools on your machine, reachable at a public https URL.
+2. **The Fatypc connector** added to your Gemini account.
+3. **The bridge**: fatypc's `ask-gemini` and `gemini-inbox`, [agent-browser](https://www.npmjs.com/package/agent-browser), and a Chromium-based browser signed in to Google.
+4. **neon-acp**, registered with your ACP client.
 
-```bash
-git clone https://github.com/Wizhill05/neon-acp.git
-sudo install -m 755 -o root -g root neon-acp/neon_acp.py /usr/local/bin/neon-acp
-```
+**Follow the [setup guide](docs/setup.md).** It covers each piece in order, with browser setup for desktops, headless servers and browsers you already run, and a troubleshooting table. It also has a prompt you can paste into a coding agent to do the setup for you.
 
-Install it root-owned, like fatypc's bridge. Your ACP client runs this file outside fatypc's sandbox on every turn, and with fatypc in full mode Gemini can write to most of your home folder. A copy in `~/.local/bin` is a place where Gemini could replace the agent with its own code (fatypc makes `~/.local/bin` read-only since its security fixes, but older versions don't). Without sudo, `install -m 755 neon-acp/neon_acp.py ~/.local/bin/neon-acp` works too; only do that on a machine where you accept the risk.
-
-### Tool rows (recommended)
-
-Apply the activity-log patch to your fatypc checkout and restart the server:
+If you already have fatypc and `ask-gemini` working:
 
 ```bash
-cd ~/fatypc
-git apply ~/neon-acp/fatypc-activity-log.patch
-./run.sh restart        # or: systemctl --user restart fatypc
+git clone https://github.com/Wizhill05/neon-acp.git && cd neon-acp
+./install.sh            # installs ~/.local/bin/neon-acp, creates ~/.config/neon-acp/config, runs the doctor
+neon-acp doctor --live  # sends Gemini a one-word test question through the whole chain
+neon-acp config t3      # prints the T3 Code provider entry (or: config zed)
 ```
 
-The log is `state/activity.jsonl` in the fatypc folder. The model can't see that folder, the log is created mode 600 (it holds the content of every file Gemini writes and every command it runs), and it rotates at 5 MB. Without the patch, everything except the tool rows still works.
+`neon-acp doctor` checks every piece: the fatypc service, its local and public URLs, the activity log, `gemini-inbox` on fatypc's `PATH`, `ask-gemini`, agent-browser, the browser and display, and whether your client knows about neon-acp. Each problem comes with the command that fixes it.
 
-If your fatypc checkout isn't at `~/fatypc`, set `NEON_ACP_ACTIVITY` to the log's full path in the agent's environment.
-
-### Register it in T3 Code
-
-Add a provider instance to `~/.t3/userdata/settings.json`, under `providerInstances`, then restart T3 Code if the provider doesn't appear:
-
-```json
-"gemini-neon": {
-  "driver": "acpRegistry",
-  "displayName": "Gemini Neon",
-  "enabled": true,
-  "config": {
-    "source": "local",
-    "commandPath": "/usr/local/bin/neon-acp",
-    "commandArgs": []
-  }
-}
-```
-
-T3 Code probes the agent and lists the three models. Other ACP clients need the same three things: the command path, no arguments, and stdio transport.
+Requirements: Linux with systemd, Python 3.10 or newer (neon-acp itself uses only the standard library), and a Google account whose Gemini web app has the Neon model and custom connectors.
 
 ## Use
 
@@ -81,64 +57,24 @@ T3 Code probes the agent and lists the three models. Other ACP clients need the 
 - **Follow-up:** send another message to the same thread.
 - **Stop:** interrupt the thread, or `task_cancel` a delegated task.
 
-## Setup prompt for your agent
-
-Paste this into Claude Code, Codex or another coding agent on the machine. It assumes the agent can run shell commands there.
-
-```text
-Set up neon-acp so I can use the Gemini web app (Neon model) as an agent inside my ACP client.
-
-Repos:
-- fatypc (MCP server + Gemini bridge): https://github.com/Wizhill05/fatypc
-- neon-acp (ACP agent):                 https://github.com/Wizhill05/neon-acp
-
-Do this in order, and stop and tell me if a step fails or needs something only I can do
-(signing in to Google, adding the connector in the Gemini web app, choosing a public URL):
-
-1. fatypc server. If it isn't installed, follow its README: clone it to ~/fatypc, run
-   ./install.sh with my public https URL (ask me for it), and print the passphrase. If it's
-   already installed, find the checkout and the systemd unit, and confirm /health answers.
-2. Gemini connector. Tell me to add the server's /mcp URL as a custom connector in the Gemini
-   web app and approve it with the passphrase. Wait for me to confirm.
-3. Bridge. Install ask-gemini and gemini-inbox from fatypc's bridge/ (bridge/install.sh) and
-   agent-browser (npm install -g agent-browser). Then test it:
-   echo "Reply with the word ok." | ask-gemini -C /tmp --new --window 0 --timeout 600
-   If Chrome needs a Google sign-in, ask me to do it, then rerun the test.
-4. Activity log. Clone neon-acp, then in the fatypc checkout run
-   git apply <neon-acp>/fatypc-activity-log.patch, restart the fatypc service, and confirm
-   state/activity.jsonl gets a line when a tool runs. If the checkout isn't ~/fatypc, note the
-   log path for step 6.
-5. Agent. Install it root-owned with sudo install -m 755 -o root -g root <neon-acp>/neon_acp.py /usr/local/bin/neon-acp and run
-   the tests: python3 -m unittest discover -s tests (in the neon-acp folder).
-6. Register it with my ACP client. For T3 Code, back up ~/.t3/userdata/settings.json, then add
-   providerInstances."gemini-neon" with driver "acpRegistry", displayName "Gemini Neon",
-   enabled true, and config {source: "local", commandPath: "/usr/local/bin/neon-acp",
-   commandArgs: []}. If the log isn't at ~/fatypc/state/activity.jsonl, wrap the command in a
-   small script that exports NEON_ACP_ACTIVITY and point commandPath at the script. For any
-   other client, find its local ACP agent setting and use the same command.
-7. Smoke test. Open a thread (or delegate a task) on Gemini Neon, model "hydrogen", in a
-   scratch git folder that is NOT inside the fatypc checkout. Ask it to read one file and run
-   one command. Confirm the thread shows progress, tool rows and an answer with a Gemini chat
-   link. Then send a follow-up that refers to the first question and confirm the answer knows
-   it, and that no Gemini tabs are left open in Chrome afterwards.
-
-Report what you installed, every file you changed (with backups), and the smoke-test result.
-```
-
 ## Configuration
 
-All settings are optional environment variables:
+Settings go in `~/.config/neon-acp/config` as `KEY=VALUE` lines, or in the agent's environment (the environment wins). Every line is passed on to `ask-gemini` too, so the bridge's `GEMINI_*` browser settings (account, browser command, profile, display, debugging port) live in the same file. [config.example](config.example) documents them all. The neon-acp settings:
 
 | Variable | Default | What it sets |
 |---|---|---|
+| `NEON_ACP_PATH` | | Folders put in front of `PATH`, for clients started with a short `PATH` |
 | `NEON_ACP_ASK` | `ask-gemini` on `PATH` | The `ask-gemini` command |
-| `NEON_ACP_ACTIVITY` | `~/fatypc/state/activity.jsonl` | fatypc's activity log |
+| `NEON_ACP_FATYPC_UNIT` | `fatypc` | The fatypc systemd user unit, used to find its folder and settings |
+| `NEON_ACP_FATYPC_DIR` | the unit's folder, else `~/fatypc` | The fatypc checkout |
+| `NEON_ACP_ACTIVITY` | `<fatypc STATE_DIR>/activity.jsonl` | fatypc's activity log |
 | `NEON_ACP_STATE` | `~/.cache/neon-acp` | Saved sessions and `proxy.log` (every method the client calls) |
 | `NEON_ACP_ACTIVE` | `~/.cache/neon-acp/active` | Markers for runs in progress, used to match tool calls to sessions |
 | `NEON_ACP_TIMEOUT` | `3600` | Seconds `ask-gemini` waits for an answer |
 | `NEON_ACP_WINDOW` | `0` | `0`: one chat per prompt, tab closed after each turn. Above `0`: minutes one chat stays open and takes follow-ups (the tab stays open that long) |
-| `NEON_ACP_CDP_PORT` | `$GEMINI_CDP_PORT` or `9226` | Chrome's debugging port, used to close tabs |
-| `NEON_ACP_BROWSER` | `agent-browser` | Fallback for closing a tab when the chat URL isn't known yet |
+| `NEON_ACP_CDP_PORT` | `$GEMINI_CDP_PORT` or `9226` | The browser's debugging port, used to close tabs |
+| `NEON_ACP_BROWSER` | `$GEMINI_AGENT_BROWSER` or `agent-browser` | Fallback for closing a tab when the chat URL isn't known yet |
+| `NEON_ACP_CONFIG` | `~/.config/neon-acp/config` | The config file itself |
 
 ## Limits
 
@@ -155,7 +91,7 @@ All settings are optional environment variables:
 python3 -m unittest discover -s tests
 ```
 
-The tests drive the agent over stdio with a fake `ask-gemini`, so they need no browser or network. They cover streaming, tool rows, session resume in a new process, follow-up context, tab closing, follow-up-window mode, matching tool calls in concurrent sessions, error reporting and cancel.
+The tests drive the agent over stdio with a fake `ask-gemini`, so they need no browser or network. They cover streaming, tool rows, session resume in a new process, follow-up context, tab closing, follow-up-window mode, matching tool calls in concurrent sessions, error reporting, cancel, the config file, finding fatypc's activity log, and the `doctor` and `config` commands.
 
 ## License
 

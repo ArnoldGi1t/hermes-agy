@@ -1,0 +1,61 @@
+# neon-acp settings: ~/.config/neon-acp/config
+#
+# KEY=VALUE lines. Everything here is optional; uncomment only what you need, then run
+# `neon-acp doctor` to check. Variables set in the environment win over this file. Every line is
+# also passed on to ask-gemini, so the bridge's GEMINI_* settings live here too, and you don't
+# need a wrapper script around neon-acp.
+
+# ---- Finding things -------------------------------------------------------------------------
+
+# Folders to put in front of PATH. ACP clients started from a desktop launcher often have a short
+# PATH that can't find ask-gemini or agent-browser (npm's global bin folder, ~/.local/bin).
+#NEON_ACP_PATH=~/.local/bin:~/.npm-global/bin
+
+# fatypc is found through its systemd user unit (default name: fatypc). Set one of these if you
+# run it under another unit name, or by hand.
+#NEON_ACP_FATYPC_UNIT=fatypc
+#NEON_ACP_FATYPC_DIR=~/fatypc
+# Or point straight at its activity log:
+#NEON_ACP_ACTIVITY=~/fatypc/state/activity.jsonl
+
+# The ask-gemini command, if it isn't on PATH.
+#NEON_ACP_ASK=/usr/local/bin/ask-gemini
+
+# ---- The browser (read by ask-gemini) --------------------------------------------------------
+
+# Google account to run Gemini as. Set it if the browser profile has more than one account.
+#GEMINI_ACCOUNT=you@gmail.com
+
+# The connector's name in Gemini's @ menu, if you didn't call it "Fatypc".
+#GEMINI_APP_NAME=Fatypc
+
+# Which Chromium-based browser to start (Chrome, Chromium, Brave, Edge, Vivaldi). Default: the
+# first of google-chrome, google-chrome-stable, chromium, chromium-browser on PATH.
+#GEMINI_CHROME=/usr/bin/brave-browser
+
+# The browser profile folder. Use a dedicated one, signed in to Google once.
+#GEMINI_CHROME_PROFILE=~/.config/fatypc/chrome-profile
+
+# Debugging port. If a browser is already listening here, ask-gemini uses it instead of starting one.
+#GEMINI_CDP_PORT=9226
+
+# On a machine without a desktop: the virtual display Chrome should use (see the setup guide).
+#GEMINI_DISPLAY=:99
+
+# Extra browser flags, space separated.
+#GEMINI_CHROME_ARGS=--window-size=1400,1000
+
+# 1 = remove http(s)_proxy variables before starting the browser.
+#GEMINI_STRIP_PROXY=1
+
+# ---- Behaviour ---------------------------------------------------------------------------------
+
+# Seconds to wait for Gemini's answer.
+#NEON_ACP_TIMEOUT=3600
+
+# 0 = a new Gemini chat per prompt, tab closed after each turn (default).
+# N > 0 = keep one chat open for N minutes and send follow-ups to it.
+#NEON_ACP_WINDOW=0
+
+# Where sessions and proxy.log (every ACP call) are kept.
+#NEON_ACP_STATE=~/.cache/neon-acp
