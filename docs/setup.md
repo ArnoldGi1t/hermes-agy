@@ -1,37 +1,38 @@
-# Setting up neon-acp
+# Setting up AGY at Home
 
-This guide goes from a fresh Linux machine to a working **Gemini Neon** agent in your ACP client. It takes 30 to 60 minutes, most of it spent on the public URL and the browser sign-in.
+This guide takes a fresh Linux machine to a working **AGY at Home** setup in your terminal and ACP client. Expect 30 to 60 minutes, most of it spent on the public URL and browser sign-in.
 
-You'll set up four pieces. Each one depends on the ones before it:
+Everything lives in one repo (`Wizhill05/agy-at-home`), with four parts that build on each other:
 
 ```
- your ACP client ──▶ neon-acp ──▶ ask-gemini ──▶ a Chrome it controls ──▶ gemini.google.com
- (T3 Code, Zed)      (this repo)   (fatypc bridge)  (signed in to Google)         │
-                                                                                 │ Gemini calls tools through
-                                                                                 ▼ the "Fatypc" connector
-                                         your files and shell ◀── fatypc server ◀── public https URL
+ agy-at-home ask (terminal) ─┐
+                             ├─▶ runner ──runs──▶ bridge ──CDP──▶ browser ──▶ gemini.google.com
+ ACP client ──▶ agy-at-home acp ─┘    ▲                                              │ tool calls
+                                      │ tails activity.jsonl                         ▼
+                                      └────────── server (MCP) ◀── public https URL ◀┘
+                                                       │ answers via agy-at-home-inbox
 ```
 
-| Piece | What it is | Where it comes from |
+| Part | What it does | Location |
 |---|---|---|
-| **fatypc server** | MCP server that gives Gemini file and shell tools on this machine | [Wizhill05/fatypc](https://github.com/Wizhill05/fatypc) |
-| **Gemini connector** | The fatypc server added to your Gemini account as a custom connector | You, in the Gemini web app |
-| **Bridge** | `ask-gemini` and `gemini-inbox` (in fatypc's `bridge/`), plus [agent-browser](https://www.npmjs.com/package/agent-browser) and a Chromium-based browser | fatypc repo, npm |
-| **neon-acp** | Turns your client's ACP calls into `ask-gemini` runs and streams the results back | This repo |
+| **MCP server** | Gives the model file and shell tools on this machine and logs tool activity | `server/` |
+| **Custom connector** | Connects your Google account in the Gemini web app to your MCP server | You, in the Gemini web app |
+| **Browser + bridge** | Drives `gemini.google.com` over CDP via `agent-browser` and a Chromium-based browser | `agy_at_home/bridge.py`, npm |
+| **Agent + CLI** | Provides `agy-at-home ask`, `agy-at-home acp`, `doctor`, `config` and `server` | `agy_at_home/`, `bin/` |
 
-At any point, `neon-acp doctor` (step 6) checks all of it and tells you what's missing. You can install neon-acp first just to get the doctor, then work through its list.
+You can install AGY at Home first (step 4) just to get `agy-at-home doctor`, then work through its checklist.
 
-Steps marked **(you)** need a person: a Google sign-in, a click in the Gemini web app, or a choice about your domain. A coding agent can do every other step. See [Let your coding agent do it](#let-your-coding-agent-do-it).
+Steps marked **(you)** require a person: choosing a domain, adding the connector in the Gemini web app, or signing in to Google. A coding agent can run the rest. See [Let your coding agent do it](#let-your-coding-agent-do-it).
 
 ## Before you start
 
 You need:
 
-- **A Linux machine with systemd.** A VM or a spare machine is best: in full mode, Gemini can do anything your user account can (read fatypc's [Security](https://github.com/Wizhill05/fatypc#security) section). macOS and Windows aren't supported, since fatypc needs systemd and bubblewrap. WSL2 with systemd turned on might work, but nobody has tested it.
-- **A Google account where the Gemini web app has the Neon ("Deeper analysis") model and custom connectors.** Check both at [gemini.google.com](https://gemini.google.com): the model picker should list "Deeper analysis", and Settings should have a Connectors page.
-- **A way to give the machine a stable public https URL.** Gemini connects to fatypc from Google's servers, so `localhost` won't do. Options are under [Public URL](#public-url).
-- **A Chromium-based browser** (Chrome, Chromium, Brave, Edge). Firefox and Safari don't work. See [3. The browser](#3-the-browser).
-- **An ACP client** that can run a local agent command: [T3 Code](https://github.com/pingdotgg/t3code) (tested) or [Zed](https://zed.dev/docs/ai/external-agents).
+- **A Linux machine with systemd.** A VM or spare machine is best: in full mode, the model can do anything your user account can do. Read [Security in docs/server.md](server.md#security). macOS and Windows are not supported because the server needs systemd and `bubblewrap`.
+- **A Google account where the Gemini web app has "Deeper analysis" and custom connectors.** Check at [gemini.google.com](https://gemini.google.com): the model picker should list "Deeper analysis", and Settings should include Connectors.
+- **A stable public HTTPS URL pointing at this machine.** Google's servers connect to your MCP server over HTTPS, so `localhost` is not enough. See [Public URL](#public-url).
+- **A Chromium-based browser** (Chrome, Chromium, Brave, Edge or Vivaldi). Firefox and Safari do not work. See [3. The browser](#3-the-browser).
+- **An ACP client** (optional if you only use `agy-at-home ask`): [T3 Code](https://github.com/pingdotgg/t3code) (tested) or [Zed](https://zed.dev/docs/ai/external-agents).
 
 ## 1. Packages
 
@@ -39,92 +40,102 @@ Debian or Ubuntu:
 
 ```bash
 sudo apt install git bubblewrap python3 nodejs npm
-curl -LsSf https://astral.sh/uv/install.sh | sh     # uv, for the fatypc server
+curl -LsSf https://astral.sh/uv/install.sh | sh     # uv, for the MCP server (Python 3.12+)
 python3 --version                                   # needs 3.10 or newer
 node --version                                      # needs 18 or newer
 ```
 
-On other distributions, install the same things with your package manager. A Chromium-based browser comes in step 3.
+On other distributions, install the same packages with your package manager. Browser installation is in step 3.
 
-## 2. The fatypc server
+Clone the repo:
+
+```bash
+git clone https://github.com/Wizhill05/agy-at-home.git ~/agy-at-home
+cd ~/agy-at-home
+```
+
+## 2. The server
 
 ### Public URL
 
-Pick how the internet reaches `127.0.0.1:8791` on this machine. The URL must stay the same across restarts, because Gemini remembers it.
+Pick how the internet reaches `127.0.0.1:8791` on this machine. The URL must stay the same across restarts because the web app stores it with the connector.
 
 | Option | Needs | URL looks like |
 |---|---|---|
-| **Cloudflare named tunnel** (tested) | A domain on Cloudflare (free plan is fine) | `https://mcp.yourdomain.com` |
+| **Cloudflare named tunnel** (tested) | A domain on Cloudflare (free plan works) | `https://mcp.yourdomain.com` |
 | **Tailscale Funnel** | A Tailscale account | `https://<machine>.<tailnet>.ts.net` |
 | **ngrok** with a static domain | An ngrok account | `https://<name>.ngrok-free.app` |
-| Reverse proxy on a server you own | A server and a domain | your choice |
+| Reverse proxy on a server you own | A server and a domain | Your choice |
 
-The Cloudflare commands are in fatypc's README under [Getting a public URL](https://github.com/Wizhill05/fatypc#getting-a-public-url). For Tailscale Funnel, `tailscale funnel --bg 8791` is the whole setup. A `trycloudflare.com` quick tunnel works for a first try, but its URL changes on every restart, and you'd have to re-add the connector each time.
+Cloudflare tunnel commands are in [docs/server.md](server.md#getting-a-public-url). For Tailscale Funnel, `tailscale funnel --bg 8791` is the whole setup. A `trycloudflare.com` quick tunnel works for a one-off test, but its URL changes on every restart and you would have to re-add the connector each time.
 
 ### Install
 
+From the repo root, install both the agent and the server in one command (or run `server/install.sh` directly to set up only the server):
+
 ```bash
-git clone https://github.com/Wizhill05/fatypc.git ~/fatypc
-cd ~/fatypc
-./install.sh https://mcp.yourdomain.com
-# with a Cloudflare tunnel config, so the tunnel runs as a service too:
-# ./install.sh https://mcp.yourdomain.com full --tunnel ~/.cloudflared/fatypc.yml
-./run.sh status        # service active, and /health answers
+cd ~/agy-at-home
+./install.sh --server https://mcp.yourdomain.com
+# with a Cloudflare tunnel config so the tunnel runs as a systemd user service too:
+# ./install.sh --server https://mcp.yourdomain.com full --tunnel ~/.cloudflared/agy-at-home.yml
+agy-at-home server status        # service active, and /health answers
 ```
 
-`install.sh` prints the passphrase. You'll need it in the next step (`./run.sh passphrase` shows it again). Run `sudo loginctl enable-linger $USER` once if the server should start at boot without you logged in.
+The installer prints a passphrase for the connector login (`agy-at-home server passphrase` or `server/run.sh passphrase` prints it again). Run `sudo loginctl enable-linger $USER` once if the server should start at boot without you logged in.
 
-Use full mode (the default) with neon-acp. Sandboxed mode (`./install.sh <url> ~/projects`) limits Gemini to one folder, so Neon threads only work in folders under it.
+Use full mode (the default) when working across multiple repos. Sandboxed mode (`./install.sh --server <url> ~/projects`) restricts the model to one folder, so tasks only work inside that folder.
+
+The server writes tool activity to `~/.local/state/agy-at-home/activity.jsonl` automatically. No patch is needed.
 
 ### Add the connector to Gemini (you)
 
-1. Open [gemini.google.com](https://gemini.google.com) as the Google account you'll use, then Settings → Connectors (also at `gemini.google.com/u/<n>/customize/connectors`). Add a custom connector with the URL `https://mcp.yourdomain.com/mcp`.
-2. A login page served by your fatypc opens. Enter the passphrase.
-3. Name the connector **Fatypc**. Another name works too, but then set `GEMINI_APP_NAME` to it in step 6.
-4. Set its tools to **Always allow**. Otherwise Gemini stops at the first tool call and waits for a click nobody makes.
+1. Open [gemini.google.com](https://gemini.google.com) as the Google account you will use, then go to Settings -> Connectors (also at `gemini.google.com/u/<n>/customize/connectors`). Add a custom connector with the URL `https://mcp.yourdomain.com/mcp`.
+2. A login page ("Authorize AGY at Home") served by your machine opens. Enter the passphrase.
+3. Name the connector **AGY at Home**. You can pick another name, but then set `AGY_AT_HOME_CONNECTOR` in `~/.config/agy-at-home/config`.
+4. Set its tools to **Always allow**. Otherwise the web app pauses on the first tool call waiting for a click.
 
-The labels in Gemini's settings change from time to time. Look for "Connectors", "Apps" or "Custom MCP".
+Google changes the labels in Settings occasionally. Look for "Connectors", "Apps" or "Custom MCP".
 
 ## 3. The browser
 
-`ask-gemini` drives Gemini in a real browser over the Chrome DevTools Protocol (CDP). By default it starts its own browser with a separate profile (`~/.config/fatypc/chrome-profile`) and debugging port 9226, so it doesn't touch your everyday browser. That browser profile has to be signed in to Google once.
+The bridge drives the Gemini web app in a real browser over the Chrome DevTools Protocol (CDP). By default it launches its own browser with a dedicated profile (`~/.config/agy-at-home/browser-profile`) and debugging port `9226`, leaving your everyday browser untouched. Sign in to Google in that profile once.
 
 | Browser | Works? | Setting |
 |---|---|---|
-| Google Chrome | Yes, tested | Nothing; found automatically |
-| Chromium from your distro's package | Yes | Nothing; found automatically |
-| Chromium as a Snap (Ubuntu's default) | Yes, with one change | A Snap can't use a hidden profile folder: set `GEMINI_CHROME_PROFILE=~/gemini-chrome`, or install Chrome's `.deb` |
-| Brave, Edge, Vivaldi, Opera | Should work (Chromium-based), untested | `GEMINI_CHROME=/usr/bin/brave-browser` (or that browser's command) |
-| Flatpak browsers | Untested; the sandbox may block the debugging port or the profile folder | Prefer a native package |
-| Firefox, Safari | No | They don't support the protocol agent-browser uses |
+| Google Chrome | Yes, tested | None; found automatically |
+| Chromium from your distro's package | Yes | None; found automatically |
+| Chromium as a Snap (Ubuntu default) | Yes, with one change | A Snap cannot use a hidden profile folder: set `AGY_AT_HOME_BROWSER_PROFILE=~/agy-at-home-browser`, or install Chrome's `.deb` |
+| Brave, Edge, Vivaldi, Opera | Should work (Chromium-based), untested | `AGY_AT_HOME_BROWSER=/usr/bin/brave-browser` (or that browser's path) |
+| Flatpak browsers | Untested; sandbox may block CDP or profile folder | Prefer a native package |
+| Firefox, Safari | No | Do not support the CDP protocol `agent-browser` uses |
 
-Settings go in `~/.config/neon-acp/config` (created in step 6), and neon-acp passes them on to `ask-gemini`. [config.example](../config.example) lists them all.
+Settings go in `~/.config/agy-at-home/config` (created by `./install.sh`). See [config.example](../config.example).
 
-Install Chrome on Debian or Ubuntu if you have no browser yet:
+Install Chrome on Debian or Ubuntu if you do not have a Chromium-based browser yet:
 
 ```bash
 wget https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb
 sudo apt install ./google-chrome-stable_current_amd64.deb
 ```
 
-Then follow whichever case fits the machine.
+Then follow the section that matches your machine.
 
 ### Desktop Linux
 
-You're logged in to a graphical desktop, so the browser has a screen. Go straight to [Sign in to Google](#sign-in-to-google).
+You are logged in to a graphical desktop, so the browser already has a display. Go straight to [Sign in to Google](#sign-in-to-google).
 
-One catch: ACP clients started from a desktop launcher sometimes don't get `DISPLAY`. If doctor passes in your terminal but the client reports "Chrome didn't come up", add `GEMINI_DISPLAY=:0` (or whatever `echo $DISPLAY` prints) to the config.
+One catch: ACP clients launched from a desktop menu sometimes do not inherit `DISPLAY`. If `agy-at-home doctor` passes in your terminal but the client reports that the browser did not start, set `AGY_AT_HOME_DISPLAY=:0` (or whatever `echo $DISPLAY` prints) in `~/.config/agy-at-home/config`.
 
 ### Headless server
 
-A VM or server with no screen needs a virtual display for the browser, plus a way to see it once for the sign-in.
+A VM or server with no screen needs a virtual display for the browser and a temporary VNC connection for the one-time sign-in.
 
 ```bash
 sudo apt install xvfb x11vnc
 mkdir -p ~/.config/systemd/user
-cat > ~/.config/systemd/user/gemini-display.service <<'EOF'
+cat > ~/.config/systemd/user/agy-at-home-display.service <<'EOF'
 [Unit]
-Description=Virtual display :99 for the Gemini browser
+Description=Virtual display :99 for AGY at Home browser
 
 [Service]
 ExecStart=/usr/bin/Xvfb :99 -screen 0 1400x1000x24 -nolisten tcp
@@ -134,12 +145,12 @@ Restart=always
 WantedBy=default.target
 EOF
 systemctl --user daemon-reload
-systemctl --user enable --now gemini-display
+systemctl --user enable --now agy-at-home-display
 ```
 
-Then set `GEMINI_DISPLAY=:99` in `~/.config/neon-acp/config`.
+Add `AGY_AT_HOME_DISPLAY=:99` to `~/.config/agy-at-home/config`.
 
-To see the display for the sign-in, serve it over VNC, but only to localhost, and reach it through SSH:
+To view `:99` for sign-in, expose VNC on localhost only and forward it over SSH:
 
 ```bash
 # on the server
@@ -149,181 +160,162 @@ ssh -L 5900:127.0.0.1:5900 you@your-server
 # then point a VNC viewer at localhost:5900
 ```
 
-On a Tailscale network you can skip the SSH tunnel and connect to the server's Tailscale address, as long as you trust everyone on that tailnet.
+On a Tailscale network you can connect over your tailnet address instead of an SSH tunnel, if you trust everyone on that tailnet.
 
 ### Use a browser you already run
 
-If a browser already listens on the debugging port, `ask-gemini` uses it and opens its tabs there, and neon-acp closes each tab when the turn ends. That's useful when you already keep a browser running as a service. Start it with a debugging port and a dedicated profile (Chrome 136 and later refuse a debugging port on the default profile):
+If a browser is already listening on the CDP port, the bridge reuses it, opens its tabs there, and closes each tab when the turn ends. Start it with a debugging port and a dedicated profile (Chrome 136 and later refuse a debugging port on the default profile):
 
 ```bash
-google-chrome --remote-debugging-port=9226 --user-data-dir=$HOME/gemini-chrome
+google-chrome --remote-debugging-port=9226 --user-data-dir="$HOME/.config/agy-at-home/browser-profile"
 ```
 
-If it uses a port other than 9226, set `GEMINI_CDP_PORT` to that port.
+If it uses a port other than `9226`, set `AGY_AT_HOME_CDP_PORT` in `~/.config/agy-at-home/config`.
 
 ### Sign in to Google
 
-Do this once, with the browser started **without** the debugging port. Google can refuse sign-ins in a browser that is being remote-controlled.
+Do this once with the browser started **without** the debugging port. Google can reject sign-ins in a remote-controlled browser.
 
 ```bash
-# use the same profile folder ask-gemini will use (GEMINI_CHROME_PROFILE, if you changed it)
-google-chrome --user-data-dir=$HOME/.config/fatypc/chrome-profile https://gemini.google.com
-# headless server: prefix with DISPLAY=:99 and watch it over VNC
+# use the same profile folder as AGY_AT_HOME_BROWSER_PROFILE
+google-chrome --user-data-dir="$HOME/.config/agy-at-home/browser-profile" https://gemini.google.com
+# headless server: prefix with DISPLAY=:99 and view it over VNC
 ```
 
-1. Sign in to the Google account that has the connector.
-2. Open a chat, type `@Fatypc` and check that the connector shows up in the menu.
-3. **Close the browser.** Only one browser can use a profile at a time, and `ask-gemini` starts its own.
+1. Sign in to the Google account that has the **AGY at Home** connector.
+2. Open a chat, type `@AGY` and confirm **AGY at Home** appears in the menu.
+3. **Close the browser.** Only one browser process can use a profile at a time, and the bridge starts its own.
 
-If the profile has more than one Google account, set `GEMINI_ACCOUNT=you@gmail.com`. `ask-gemini` then stops with an error instead of running as the wrong account.
+If the profile has more than one Google account, set `AGY_AT_HOME_ACCOUNT=you@gmail.com` in `~/.config/agy-at-home/config`. The bridge then stops with an error instead of running under the wrong account.
 
-## 4. The bridge
+## 4. Install AGY at Home
+
+Install `agent-browser` and run the top-level installer (skip `./install.sh` if you already ran `./install.sh --server ...` in step 2):
 
 ```bash
 npm install -g agent-browser
-cd ~/fatypc/bridge && ./install.sh      # root-owned copies in /usr/local/bin (asks for sudo)
+cd ~/agy-at-home && ./install.sh
 ```
 
-The sudo install is deliberate. Gemini runs without sudo, so it can't change the commands that you and your agent run. `PREFIX=~/.local/bin ./install.sh` avoids sudo, but then Gemini can edit those files in full mode.
+By default, `./install.sh` installs root-owned copies using `sudo`:
 
-Gemini runs `gemini-inbox` through fatypc's `run_command` to hand back its answer, so `gemini-inbox` must be on the `PATH` in fatypc's settings (`~/.config/fatypc/env`). `/usr/local/bin` usually is. If you used another `PREFIX`, add that folder to the `PATH=` line there and run `systemctl --user restart fatypc`.
+- Package: `/usr/local/lib/agy-at-home/agy_at_home/`
+- Commands: `/usr/local/bin/agy-at-home` and `/usr/local/bin/agy-at-home-inbox`
+- Agent config: `~/.config/agy-at-home/config` (folder mode `700`, created from [config.example](../config.example) if missing)
 
-Try the bridge on its own. It opens Gemini, asks one question and prints the answer:
+Root-owned is the default for security: your editor and shell run these files outside the server's sandbox, and the model runs without sudo so it cannot overwrite them. `PREFIX=~/.local ./install.sh` installs into `~/.local/lib/agy-at-home` and `~/.local/bin` without sudo, but in full mode the model can edit files under `~/.local`.
+
+The model runs `agy-at-home-inbox` through the server's `run_command` to return answers, so `agy-at-home-inbox` must be on the `PATH` in `~/.config/agy-at-home/server.env`. `/usr/local/bin` is included by default. If you used a custom `PREFIX`, add `$PREFIX/bin` to `PATH=` in `~/.config/agy-at-home/server.env` and run `agy-at-home server restart`.
+
+Run the doctor to verify every piece:
 
 ```bash
-mkdir -p /tmp/neon-test
-echo "Connectivity test: don't read or change any files, just hand in the single word OK." \
-  | ask-gemini -C /tmp/neon-test --model hydrogen --new --window 0 --timeout 600
+agy-at-home doctor
 ```
 
-If this works, the hard part is done.
-
-## 5. Tool rows (recommended)
-
-Without this step neon-acp still works, but threads show only progress and the answer, without a row for each file read, command and edit. fatypc needs a small patch so that it logs every tool call:
+Fix any `FAIL` lines and run it again. Then run the live check, which sends a one-word test question through the full chain:
 
 ```bash
-cd ~/fatypc
-git apply ~/neon-acp/fatypc-activity-log.patch     # path to your neon-acp clone
-systemctl --user restart fatypc
+agy-at-home doctor --live
 ```
 
-The log goes to `state/activity.jsonl` in the fatypc folder, which Gemini can't see. neon-acp finds it through the `fatypc` systemd unit. If you run fatypc another way, set `NEON_ACP_FATYPC_DIR` or `NEON_ACP_ACTIVITY` in the config.
-
-## 6. neon-acp
+You can also test the CLI directly in a scratch folder:
 
 ```bash
-git clone https://github.com/Wizhill05/neon-acp.git ~/neon-acp
-cd ~/neon-acp && ./install.sh
+mkdir -p /tmp/agy-test
+agy-at-home ask -C /tmp/agy-test -m fast "Connectivity test: do not read or change any files, just answer OK."
 ```
 
-This installs `~/.local/bin/neon-acp` (`PREFIX=/usr/local/bin ./install.sh` for elsewhere), creates `~/.config/neon-acp/config` from [config.example](../config.example), and runs the doctor:
+## 5. Register it with your ACP client
 
-```
-$ neon-acp doctor
-fatypc server (Gemini's hands on this machine)
-  [  ok  ] fatypc.service is running from /home/you/fatypc
-  [  ok  ] answers on http://127.0.0.1:8791/health
-  [  ok  ] public URL https://mcp.yourdomain.com reaches it
-  [ warn ] fatypc doesn't write an activity log, so threads show no tool rows
-           fix: cd /home/you/fatypc && git apply .../fatypc-activity-log.patch && ...
-Bridge (drives the Gemini web app)
-  [  ok  ] ask-gemini /usr/local/bin/ask-gemini
-  [ FAIL ] agent-browser not found on PATH
-           fix: npm install -g agent-browser   (needs Node.js 18+)
-...
-```
+`agy-at-home config` prints the exact configuration snippet with your installed binary path filled in. Clients invoke `agy-at-home` with `commandArgs: ["acp"]`.
 
-Fix the `FAIL` lines, run it again, then run the live check, which sends Gemini a one-word question through the whole chain:
+**T3 Code.** Print the entry and add it under `providerInstances` in `~/.t3/userdata/settings.json` (back the file up first), then restart T3 Code:
 
 ```bash
-neon-acp doctor --live
+agy-at-home config t3
 ```
 
-## 7. Register it with your ACP client
+T3 Code probes the agent and lists three models: `deep`, `fast` and `auto`.
 
-`neon-acp config` prints the snippet for each client with your install path filled in.
-
-**T3 Code.** Add the entry under `providerInstances` in `~/.t3/userdata/settings.json` (back the file up first), then restart T3 Code:
+**Zed.** Print the entry and add it under `agent_servers` in `~/.config/zed/settings.json`:
 
 ```bash
-neon-acp config t3
+agy-at-home config zed
 ```
 
-T3 Code probes the agent and lists three models: `neon`, `hydrogen` and `auto`.
+**Other ACP clients.** Run `/usr/local/bin/agy-at-home acp` over stdio (running `agy-at-home` with no arguments and a non-tty stdin also starts ACP mode).
 
-**Zed.** Add the entry under `agent_servers` in `~/.config/zed/settings.json`:
+ACP clients often launch agents with a shorter `PATH` and fewer environment variables than your terminal. If `agy-at-home doctor` passes in your terminal but the client fails, set `AGY_AT_HOME_PATH` and `AGY_AT_HOME_DISPLAY` in `~/.config/agy-at-home/config`.
 
-```bash
-neon-acp config zed
-```
+## 6. Test it end to end
 
-**Other ACP clients.** Run the `neon-acp` command with no arguments over stdio.
+In a scratch git folder, **not** inside `~/agy-at-home/server` (the server hides its own folder from the model):
 
-ACP clients often start agents with a shorter `PATH` and fewer environment variables than your terminal. If something passes in `neon-acp doctor` but fails in the client, put the missing folders in `NEON_ACP_PATH` and the missing settings (`GEMINI_DISPLAY`, for example) in the config file.
-
-## 8. Test it end to end
-
-In a scratch git folder, **not** inside the fatypc folder (Gemini can't see that one):
-
-1. Open a thread on Gemini Neon with model `hydrogen` (it's faster) and ask it to read one file and run one command, for example "Read README.md and run `ls -la`, then summarise".
-2. You should see progress lines, a tool row for the read and one for the command, then the answer with a Gemini chat link at the end.
-3. Send a follow-up that refers to the first answer. The reply should know what it said before.
-4. Afterwards, no Gemini tabs should be left open in the browser.
+1. Open a thread with **AGY at Home** using model `fast` and ask it to read one file and run one command, for example: "Read README.md and run `ls -la`, then summarize."
+2. Confirm you see progress lines, a tool row for the read, a tool row for the command, and the final answer with a chat link at the end.
+3. Send a follow-up that refers to the first answer. Confirm it remembers the earlier turn.
+4. Confirm no leftover chat tabs remain open in the browser.
 
 ## Troubleshooting
 
-Logs: `~/.cache/neon-acp/proxy.log` (every call the client made), `journalctl --user -u fatypc -n 100` (the server), and `fatypc-chrome.log` in `/tmp` (browser start-up).
+Logs to check:
+
+- Agent and ACP calls: `~/.cache/agy-at-home/agent.log`
+- MCP server: `agy-at-home server logs` (or `journalctl --user -u agy-at-home-server -n 100`)
+- Browser startup: `/tmp/agy-at-home-browser.log`
 
 | Symptom | Likely cause | Fix |
 |---|---|---|
-| Gemini Neon doesn't show up in the client | Wrong `commandPath`, or the client wasn't restarted | `neon-acp config t3` for the right path, restart the client, check `proxy.log` for an `initialize` line |
-| `ask-gemini failed (exit 1)` … `Chrome didn't come up` | No display, wrong browser command, or the profile is open in another browser | Close other browsers using that profile; set `GEMINI_DISPLAY` / `GEMINI_CHROME`; read `/tmp/fatypc-chrome.log` |
-| `Gemini opened as X, not Y` | The profile's signed-in account isn't `GEMINI_ACCOUNT` | Sign in to the right account ([Sign in to Google](#sign-in-to-google)) or change `GEMINI_ACCOUNT` |
-| Gemini shows a sign-in page | The profile was never signed in, or the session expired | [Sign in to Google](#sign-in-to-google) again |
-| `exit 3: Gemini had no tools` | Connector not attached, fatypc unreachable, or Gemini's tool-call quota used up | Check `@Fatypc` appears in a chat and matches `GEMINI_APP_NAME`; `neon-acp doctor` for the server and public URL; otherwise wait for the quota to reset |
-| A turn hangs until it times out | Gemini is waiting for an "Allow" click, or can't run `gemini-inbox` | Set the connector's tools to Always allow; doctor checks `gemini-inbox` is on fatypc's `PATH` |
-| No tool rows, but answers work | Activity-log patch missing, or neon-acp is reading the wrong log | `neon-acp doctor`; set `NEON_ACP_FATYPC_UNIT`, `NEON_ACP_FATYPC_DIR` or `NEON_ACP_ACTIVITY` |
-| Works in the terminal, fails in the client | The client's `PATH` or `DISPLAY` differs | `NEON_ACP_PATH`, `GEMINI_DISPLAY` in the config file |
-| Model or Task-mode selection fails | Gemini changed its UI labels | Update `MODELS` / `start_chat` in fatypc's `bridge/ask_gemini.py` and reinstall the bridge |
-| Passphrase rejected on the connector login | Typo, or the rate limit kicked in | `./run.sh passphrase` shows it; wait 15 minutes after repeated failures |
+| AGY at Home does not show up in the client | Wrong `commandPath` or `commandArgs`, or client was not restarted | Run `agy-at-home config t3` (or `zed`), check `commandArgs` is `["acp"]`, restart client, check `agent.log` for `initialize` |
+| Browser fails to start (exit 1) | No display, wrong browser binary, or profile is open in another browser | Close other browsers using that profile; set `AGY_AT_HOME_DISPLAY` or `AGY_AT_HOME_BROWSER`; read `/tmp/agy-at-home-browser.log` |
+| Account mismatch error | Signed-in account does not match `AGY_AT_HOME_ACCOUNT` | Sign in to the right account ([Sign in to Google](#sign-in-to-google)) or update `AGY_AT_HOME_ACCOUNT` |
+| Web app shows a sign-in page | Profile was never signed in, or Google session expired | Follow [Sign in to Google](#sign-in-to-google) again |
+| Exit 3 (no tools) | Connector not attached, server unreachable, or tool-call quota reached | Check `@AGY` appears in a chat and matches `AGY_AT_HOME_CONNECTOR`; run `agy-at-home doctor`; otherwise wait for quota reset |
+| Turn hangs until timeout | Connector waiting for an "Allow" click, or `agy-at-home-inbox` not on server `PATH` | Set connector tools to Always allow; check `agy-at-home doctor` for `agy-at-home-inbox` on server `PATH` |
+| No tool rows, but answers work | Wrong server unit, env file or activity log path | Run `agy-at-home doctor`; set `AGY_AT_HOME_SERVER_UNIT`, `AGY_AT_HOME_SERVER_ENV` or `AGY_AT_HOME_ACTIVITY` |
+| Works in terminal, fails in ACP client | Client has a shorter `PATH` or no `DISPLAY` | Set `AGY_AT_HOME_PATH` and `AGY_AT_HOME_DISPLAY` in `~/.config/agy-at-home/config` |
+| Model or Task-mode selection fails | Google changed UI labels in the Gemini web app | Update the UI labels in `agy_at_home/bridge.py` and re-run `./install.sh` |
+| Passphrase rejected on connector login | Typo, or rate limit triggered | Run `agy-at-home server passphrase` to check; wait 15 minutes after repeated failures |
 
 ## Updating
 
 ```bash
-cd ~/fatypc && git stash && git pull && git stash pop     # keeps the activity-log patch
-(cd bridge && ./install.sh) && systemctl --user restart fatypc
-cd ~/neon-acp && git pull && ./install.sh
+cd ~/agy-at-home
+git pull
+./install.sh
+agy-at-home server restart
 ```
 
-If `git stash pop` conflicts, drop the stash with `git checkout server.py && git stash drop`, then apply the patch again (step 5).
+If server dependencies changed in `server/pyproject.toml`, run `(cd server && uv sync)` before restarting the server.
 
 ## Uninstall
 
 ```bash
-rm ~/.local/bin/neon-acp; rm -r ~/.config/neon-acp ~/.cache/neon-acp
-# remove the gemini-neon entry from your client's settings
-cd ~/fatypc && ./run.sh stop                # stops and disables the server (and tunnel)
-sudo rm /usr/local/bin/ask-gemini /usr/local/bin/gemini-inbox
+agy-at-home server stop                          # stops and disables server and tunnel units
+sudo rm -rf /usr/local/lib/agy-at-home /usr/local/bin/agy-at-home /usr/local/bin/agy-at-home-inbox
+# if installed with PREFIX=~/.local instead:
+# rm -rf ~/.local/lib/agy-at-home ~/.local/bin/agy-at-home ~/.local/bin/agy-at-home-inbox
+rm -rf ~/.config/agy-at-home ~/.cache/agy-at-home ~/.local/state/agy-at-home
 ```
 
-Then remove the connector in Gemini's settings and delete `~/fatypc/state/oauth.json` so old tokens stop working.
+Remove the `agy-at-home` entry from your ACP client's settings, remove the **AGY at Home** connector in the Gemini web app's settings, and delete `~/.local/state/agy-at-home/oauth.json` (already removed above) so old tokens stop working.
 
 ## Let your coding agent do it
 
 Paste this into Claude Code, Codex or another coding agent that can run shell commands on the machine:
 
 ```text
-Set up neon-acp on this machine so I can use the Gemini web app (Neon model) as an agent in my
-ACP client. Follow the guide at https://github.com/Wizhill05/neon-acp/blob/main/docs/setup.md
-step by step.
+Set up AGY at Home on this machine so I can use the Gemini web app as a coding agent from the
+terminal and my ACP client. Follow the guide at
+https://github.com/Wizhill05/agy-at-home/blob/main/docs/setup.md step by step.
 
 - Stop and ask me whenever a step is marked (you), or needs something only I can give: choosing
   the public URL and domain, adding the connector in the Gemini web app, signing in to Google
   in the browser, and anything that needs sudo.
-- Install neon-acp early (step 6) so you can run `neon-acp doctor` after each step, and keep
-  going until it shows no FAIL lines. Then run `neon-acp doctor --live`.
+- Install AGY at Home early (step 4) so you can run `agy-at-home doctor` after each step, and
+  keep going until it shows no FAIL lines. Then run `agy-at-home doctor --live`.
 - Back up every settings file before you change it.
-- Finish with the end-to-end test in step 8, then report what you installed, every file you
+- Finish with the end-to-end test in step 6, then report what you installed, every file you
   changed (with its backup), and the doctor and test results.
 ```
