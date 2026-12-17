@@ -51,9 +51,11 @@ cd server
 ./install.sh https://mcp.example.com ~/projects           # sandboxed to one folder
 ```
 
-`server/install.sh` runs `uv sync`, writes `~/.config/agy-at-home/server.env` (preserving any existing `PORT` and `STATE_DIR`), installs and starts `agy-at-home-server.service` (and `agy-at-home-tunnel.service` if `--tunnel` or `--ngrok` is given; `--no-tunnel` removes an old tunnel unit), and prints the MCP URL and your passphrase.
+`server/install.sh` must be run as your normal user (never with `sudo`). It runs `uv sync`, checks that `PORT` is free (or already held by `agy-at-home-server.service`) so it does not start into a crash loop, writes `~/.config/agy-at-home/server.env` (preserving any existing `PORT` and `STATE_DIR`), clears any failed state with `systemctl --user reset-failed`, installs and starts `agy-at-home-server.service` (and `agy-at-home-tunnel.service` if `--tunnel` or `--ngrok` is given; `--no-tunnel` removes an old tunnel unit), and prints the MCP URL and your passphrase.
 
-Control the service with `agy-at-home server` (or `server/run.sh` when running the server standalone):
+If port `8791` is already used by another program, pass a free port with `PORT=8792 ./install.sh …` (or run `agy-at-home setup --from server`, which picks a free port and updates your tunnel automatically).
+
+Control the service with `agy-at-home server` (or `server/run.sh` when running the server standalone). Both `agy-at-home server start` and `restart` run `systemctl --user reset-failed` first, clearing systemd's `start-limit-hit` state if the service previously failed:
 
 ```bash
 agy-at-home server status            # or: server/run.sh status

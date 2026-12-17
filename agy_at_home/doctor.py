@@ -11,7 +11,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-from agy_at_home import VERSION, config, runner
+from agy_at_home import VERSION, config, runner, system
 
 
 class Report:
@@ -65,7 +65,7 @@ def _browser_binary() -> str | None:
 
 def _browser_profile() -> Path:
     from agy_at_home import bridge
-    return Path(bridge.PROFILE)
+    return bridge.profile_dir()
 
 
 class _LiveSink(runner.Sink):
@@ -93,6 +93,10 @@ def doctor(live: bool = False) -> int:
     print(f"agy-at-home {VERSION} setup check   (guide: {docs})")
 
     r.section("agy-at-home")
+    if os.geteuid() == 0:
+        sudo_user = os.environ.get("SUDO_USER")
+        fix = f"run without sudo (as {sudo_user}): agy-at-home doctor" if sudo_user else "run without sudo as your normal user"
+        r.line("warn", "running as root — this checks root's files, not yours", fix)
     r.line("ok", f"python {sys.version.split()[0]}, running {_self_path()}")
     if config.CONFIG.exists():
         r.line("ok", f"config file {config.CONFIG}")
@@ -109,30 +113,44 @@ def doctor(live: bool = False) -> int:
     f = config.server_install()
     env = f["env"]
     port = env.get("PORT", "8791")
+    try:
+        port_num = int(port)
+    except ValueError:
+        port_num = system.DEFAULT_PORT
     code, body = _get(f"http://127.0.0.1:{port}/health")
     healthy = code == 200
+    unit_name = f["unit"] if f["unit"].endswith(".service") else f"{f['unit']}.service"
+    port_ours = system.port_is_ours(port_num, unit=unit_name) if (healthy and f["unit_found"]) else False
     if f["unit_found"]:
         state = subprocess.run(
             ["systemctl", "--user", "is-active", f["unit"]],
             capture_output=True, text=True,
         ).stdout.strip()
         if state == "active":
-            r.line("ok", f"{f['unit']}.service is running from {f['dir'] or '(unknown folder)'}")
+            r.line("ok", f"{unit_name} is running from {f['dir'] or '(unknown folder)'}")
         else:
-            r.line("fail", f"{f['unit']}.service is {state or 'not running'}",
+            r.line("fail", f"{unit_name} is {state or 'not running'}",
                    "agy-at-home server restart; agy-at-home server logs")
     elif healthy:
-        r.line("warn", f"a server answers on port {port}, but there's no {f['unit']}.service unit to find its folder",
+        r.line("warn", f"a server answers on port {port}, but there's no {unit_name} unit to find its folder",
                "set AGY_AT_HOME_SERVER_UNIT to its unit name, or AGY_AT_HOME_SERVER_DIR to its folder, in the config file")
     else:
-        r.line("fail", f"server isn't installed (no {f['unit']}.service unit)",
+        r.line("fail", f"server isn't installed (no {unit_name} unit)",
                f"install it: {docs}#2-the-server\n"
                "running it another way? set AGY_AT_HOME_SERVER_UNIT (unit name) or AGY_AT_HOME_SERVER_DIR (its folder)")
     if not env:
         r.line("warn", f"can't read the server settings file {f['env_file']}",
                "server/install.sh writes it; without it agy-at-home assumes port 8791 and ~/.local/state/agy-at-home")
-    if healthy:
+    if healthy and not f["unit_found"]:
+        r.line("warn", f"answers on http://127.0.0.1:{port}/health (could not verify unit ownership without systemd)")
+    elif healthy and port_ours:
         r.line("ok", f"answers on http://127.0.0.1:{port}/health")
+    elif healthy:
+        r.line(
+            "fail",
+            f"another program answers on http://127.0.0.1:{port}/health (not {unit_name})",
+            "rerun: agy-at-home setup --from server",
+        )
     else:
         r.line("fail", f"nothing answers on http://127.0.0.1:{port}/health ({code or body})",
                "start the server (see above) and check PORT in its settings file")

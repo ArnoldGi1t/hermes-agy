@@ -15,7 +15,7 @@ cd "$(dirname "$0")"
 REPO_DIR="$(pwd)"
 
 usage() {
-  sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,12p' "./$(basename "$0")" | sed 's/^# \{0,1\}//'
 }
 
 RUN_SERVER=0
@@ -42,6 +42,15 @@ if [ "$#" -gt 0 ]; then
   esac
 fi
 
+if [ "$(id -u)" -eq 0 ]; then
+  if [ -n "${SUDO_USER:-}" ]; then
+    echo "error: don't run ./install.sh with sudo. Run it as $SUDO_USER: ./install.sh (it asks for your password itself)." >&2
+  else
+    echo "error: don't run ./install.sh as root. Log in as a normal user and run ./install.sh (it asks for your password itself)." >&2
+  fi
+  exit 2
+fi
+
 PY=/usr/bin/python3
 if ! "$PY" -c 'import sys; sys.exit(sys.version_info < (3, 10))' 2>/dev/null; then
   echo "AGY at Home needs /usr/bin/python3 version 3.10 or newer (found: $("$PY" --version 2>&1 || echo none))." >&2
@@ -62,9 +71,7 @@ CONF_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/agy-at-home"
 SUDO=""
 OWN=""
 if [ "$USE_SUDO" -eq 1 ]; then
-  if [ "$(id -u)" -ne 0 ]; then
-    SUDO="sudo"
-  fi
+  SUDO="sudo"
   OWN="-o root -g root"
 else
   echo "note: installing without sudo into $PREFIX."
@@ -186,7 +193,7 @@ if [ "$SETUP_COMPLETE" -eq 1 ]; then
   echo
   echo "Register with an ACP client:  $BIN/agy-at-home config"
 elif [ -t 0 ] && [ -t 1 ] && [ -x "$BIN/agy-at-home" ]; then
-  printf 'Run guided setup now? [Y/n] '
+  printf 'Run setup now? [Y/n] '
   if read -r ans; then
     case "$ans" in
       ""|y|Y|yes|YES|Yes)

@@ -18,7 +18,7 @@ Everything lives in one repo (`Wizhill05/agy-at-home`), with four parts that bui
 | **MCP server** | Gives the model file and shell tools on this machine and logs tool activity | `server/` |
 | **Custom connector** | Connects your Google account in the Gemini web app to your MCP server | You, in the Gemini web app |
 | **Browser + bridge** | Drives `gemini.google.com` over CDP via `agent-browser` and a Chromium-based browser | `agy_at_home/bridge.py`, npm |
-| **Agent + CLI** | Provides `agy-at-home setup`, `ask`, `acp`, `doctor`, `config` and `server` | `agy_at_home/`, `bin/` |
+| **Agent + CLI** | Provides `agy-at-home setup`, `ask`, `acp`, `doctor`, `config`, `server` and `uninstall` | `agy_at_home/`, `bin/` |
 
 ## Before you start
 
@@ -42,7 +42,7 @@ You need:
 
 ## Guided setup (recommended)
 
-Clone the repo and run `./install.sh`:
+Clone the repo and run `./install.sh` as your normal user (**never** with `sudo` — `./install.sh` and `agy-at-home setup` ask for your sudo password themselves whenever a step needs root):
 
 ```bash
 git clone https://github.com/Wizhill05/agy-at-home.git ~/agy-at-home
@@ -50,18 +50,31 @@ cd ~/agy-at-home
 ./install.sh
 ```
 
-`./install.sh` installs the package and CLI root-owned into `/usr/local` (or into `~/.local` with `PREFIX=~/.local ./install.sh`), records `AGY_AT_HOME_SERVER_DIR`, and offers to launch **`agy-at-home setup`** right away.
+`./install.sh` installs the package and CLI root-owned into `/usr/local` (or into `~/.local` with `PREFIX=~/.local ./install.sh`), records `AGY_AT_HOME_SERVER_DIR`, and prompts `Run setup now? [Y/n]`.
 
-`agy-at-home setup` walks you through all 8 steps on screen:
+Press Enter to accept each default. On a fresh run, **`agy-at-home setup`** prints a short overview (about 5 minutes; only three things require a browser: Tailscale login/Funnel approval, Google sign-in, and adding the connector in Gemini) and walks through 7 steps:
 
-1. **Requirements** — checks Python 3.10+, Node.js 18+, `agent-browser`, `uv`, `bubblewrap`, systemd user session, and a Chromium-based browser, printing exact install commands for anything missing.
-2. **Access mode** — full access (default; recommended on a VM) or a single sandbox folder.
-3. **Public URL** — **Tailscale Funnel** (recommended), Cloudflare named tunnel, ngrok static domain, your own reverse proxy, or a temporary Cloudflare quick tunnel.
-4. **MCP server** — runs `server/install.sh`, verifies local and public `/health`, and offers `sudo loginctl enable-linger $USER`.
-5. **Google sign-in** — starts the bridge browser, walks you through signing in (including VNC instructions on headless machines), verifies the account, and saves `AGY_AT_HOME_ACCOUNT`.
-6. **Plan check** — inspects available modes and Task mode, and saves `AGY_AT_HOME_MODEL` (`deep` or `auto`).
-7. **Connector** — prints the exact connector URL, MCP Server URL, passphrase, and steps in Gemini, then watches your server's OAuth store until Gemini connects and verifies the connector name.
-8. **Live test** — runs the end-to-end check (`agy-at-home doctor --live`) and prints next steps.
+1. **Requirements** (`requirements`) — checks Python 3.10+, Node.js 18+, `agent-browser`, `uv`, `bubblewrap`, systemd user session, a Chromium-based browser (and `Xvfb` on headless machines). If anything is missing, prints the exact commands and asks once: `Install what's missing now? [Y/n]`, runs them (using `sudo` only where needed), and re-checks automatically.
+2. **Access & public URL** (`access_url`) — picks a free local port (starting at `8791`, moving to `8792+` if another program holds it), then offers the recommended default:
+   ```text
+   Recommended: full access (the model can read/edit files and run commands as you, never sudo)
+                + Tailscale Funnel (free, permanent HTTPS address)
+   Press Enter to use this, or type c to choose: 
+   ```
+   Typing `c` lets you pick sandboxed mode or another tunnel (Cloudflare named tunnel, ngrok static domain, custom reverse proxy, or a temporary Cloudflare quick tunnel). For Tailscale, setup asks once before running any root steps (`install Tailscale`, `start tailscaled`, `let <user> manage Tailscale without sudo`), runs `tailscale up` (streaming any login URL), and enables Funnel on an unused HTTPS port (`443`, `8443`, or `10000`) without touching other services.
+3. **MCP server** (`server`) — re-checks the port (updating the tunnel automatically if it changed), runs `server/install.sh` (resetting any failed state first), verifies local and public `/health`, and offers `loginctl enable-linger` via `sudo`.
+4. **Google sign-in** (`sign_in`) — opens `https://gemini.google.com` in the bridge browser. On headless machines, setup starts a virtual display (`agy-at-home-display.service`, Xvfb on `:99`), saves `AGY_AT_HOME_DISPLAY=:99` in `~/.config/agy-at-home/config`, and prints `x11vnc` + SSH tunnel instructions so you can view it. If already signed in, asks `Signed in as you@gmail.com. Use this account? [Y/n]`; otherwise waits for you to sign in, detects the account, probes it, and saves `AGY_AT_HOME_ACCOUNT`.
+5. **Plan check** (`plan`) — reuses the account probe to check available modes and Task mode, and saves `AGY_AT_HOME_MODEL` (`deep` or `auto`).
+6. **Connect Gemini (your part)** (`connector`) — opens `<url_prefix>/customize/connectors` in the bridge browser, copies `<public-url>/mcp` to the clipboard, and prints the six screens and your passphrase:
+   1. Click **+** (Create custom app) at the top right
+   2. **MCP Server URL:** `https://<your-host>/mcp` (copied to the clipboard), then **Next**
+   3. Tick **"I understand and accept…"**, then **Connect**
+   4. Google: **"Link your Google Account and …"** — click **Agree and continue**
+   5. **"Authorize AGY at Home"** page from this machine: enter the **Passphrase**, then **Authorize**
+   6. **"Save your custom app"**: App name **AGY at Home**, then **Connect**
+
+   Setup watches your server's OAuth store until Gemini authorizes, waits for you to finish step 6 and press Enter, verifies `"AGY at Home"` appears in Gemini, and shows the optional **Allow** permissions step (Custom apps → AGY at Home → Available actions → set **Read only** and **Write / delete** to **Allow**).
+7. **Live test** (`live_test`) — runs `agy-at-home doctor --live`, prints how to use `agy-at-home ask`, and prints the matching `agy-at-home config t3` or `zed` snippet if either editor is detected.
 
 ### Resuming and flags
 
@@ -70,7 +83,7 @@ Press **Ctrl+C** at any point — progress is saved after every step in `~/.conf
 ```bash
 agy-at-home setup                # start or resume guided setup
 agy-at-home setup --status       # show which steps are done vs pending
-agy-at-home setup --from server  # redo from a specific step (name or number 1-8)
+agy-at-home setup --from server  # redo from a specific step (name or number 1-7)
 agy-at-home setup --restart      # forget saved answers and start over
 agy-at-home setup --yes          # accept safe defaults (still pauses for human-only steps)
 ```
@@ -110,6 +123,12 @@ Logs to check:
 | Turn hangs until timeout | Connector waiting for an "Allow" click, or `agy-at-home-inbox` not on server `PATH` | Set the app's **Available actions** to **Allow** (Customize → Connectors → Custom apps); check `agy-at-home doctor` for `agy-at-home-inbox` on server `PATH` |
 | Works in terminal, fails in ACP client | Client has a shorter `PATH` or no `DISPLAY` | Set `AGY_AT_HOME_PATH` and `AGY_AT_HOME_DISPLAY` in `~/.config/agy-at-home/config` |
 | Passphrase rejected on connector login | Typo, or rate limit triggered | Run `agy-at-home server passphrase` to check; wait 15 minutes after repeated failures |
+| Port already in use (another program answers `/health` or server fails to bind) | Another local service already listens on `8791` | Run `agy-at-home setup --from server` (picks a free port automatically and updates the tunnel), or pass `PORT=8792 ./server/install.sh …` |
+| `"start of the service was attempted too often"` (`start-limit-hit`) | systemd stopped restarting the unit after repeated failures | Run `systemctl --user reset-failed agy-at-home-server` then `agy-at-home server restart` |
+| Tailscale `"Access denied: serve config denied"` | Your user is not set as Tailscale operator | Run `sudo tailscale set --operator=$USER`, then retry |
+| Ran `install.sh` or `setup` with `sudo` | Files and systemd checks ran as `root` instead of your user | Re-run without `sudo` as your normal user, and remove `/root/.config/agy-at-home` (`sudo rm -rf /root/.config/agy-at-home`) |
+| Tailscale Funnel waits for admin approval | Funnel is not enabled on your tailnet yet | Open the approval link printed by Tailscale as a tailnet admin; if you cannot, press Ctrl+C, run `agy-at-home setup --from access_url`, type `c`, and pick another tunnel |
+| MCP Server URL not copied to clipboard on Wayland | `wl-copy` is not installed | Install `wl-clipboard` (or copy the URL directly from the terminal output) |
 
 ## Updating
 
@@ -124,15 +143,31 @@ If server dependencies changed in `server/pyproject.toml`, run `(cd server && uv
 
 ## Uninstall
 
+Run the built-in uninstaller as your normal user (never with `sudo`):
+
 ```bash
-agy-at-home server stop                          # stops and disables server and tunnel units
+agy-at-home uninstall                  # shows the removal plan and asks before deleting
+agy-at-home uninstall --keep-config    # keeps ~/.config/agy-at-home (config, server.env, browser profile)
+agy-at-home uninstall --yes            # skips the confirmation prompt
+```
+
+`agy-at-home uninstall` stops and removes `agy-at-home-server.service`, `agy-at-home-tunnel.service`, and `agy-at-home-display.service` (if installed on a headless machine), turns off AGY at Home's Tailscale Funnel mapping (without touching other Funnel/Serve entries), removes `~/.cloudflared/agy-at-home.yml` if setup wrote it, removes cache/state/config folders, and removes the installed binaries (asking for `sudo` only for `/usr/local`). It never deletes your cloned repo or custom browser profiles outside `~/.config/agy-at-home`, and prints the remaining manual steps (removing **AGY at Home** in Gemini, removing your ACP client entry, deleting the repo folder, and disabling linger if nothing else needs it).
+
+Manual fallback (if `agy-at-home` is no longer on `PATH`):
+
+```bash
+systemctl --user disable --now agy-at-home-server.service agy-at-home-tunnel.service agy-at-home-display.service
+systemctl --user reset-failed agy-at-home-server.service agy-at-home-tunnel.service agy-at-home-display.service
+rm -f ~/.config/systemd/user/agy-at-home-server.service ~/.config/systemd/user/agy-at-home-tunnel.service ~/.config/systemd/user/agy-at-home-display.service
+systemctl --user daemon-reload
+tailscale funnel --https=443 off                 # use the port AGY at Home used; never `tailscale funnel reset`
 sudo rm -rf /usr/local/lib/agy-at-home /usr/local/bin/agy-at-home /usr/local/bin/agy-at-home-inbox
 # if installed with PREFIX=~/.local instead:
 # rm -rf ~/.local/lib/agy-at-home ~/.local/bin/agy-at-home ~/.local/bin/agy-at-home-inbox
 rm -rf ~/.config/agy-at-home ~/.cache/agy-at-home ~/.local/state/agy-at-home
 ```
 
-Remove the `agy-at-home` entry from your ACP client's settings and remove the **AGY at Home** connector in the Gemini web app's settings.
+Then remove the `agy-at-home` entry from your ACP client's settings and remove the **AGY at Home** connector in the Gemini web app's settings.
 
 ## Let your coding agent do it
 
@@ -211,6 +246,18 @@ The bridge drives the Gemini web app over CDP using a dedicated profile (`~/.con
 
 #### Headless server (virtual display + VNC)
 
+`agy-at-home setup` handles the virtual display automatically on headless machines: it installs `xvfb`, starts `agy-at-home-display.service` running `Xvfb` on `:99`, and saves `AGY_AT_HOME_DISPLAY=:99` in `~/.config/agy-at-home/config`. You only need `x11vnc` and an SSH tunnel to view `:99` while signing in to Google and adding the connector:
+
+```bash
+# on the server
+x11vnc -display :99 -localhost -nopw -once &
+# on your own computer
+ssh -L 5900:127.0.0.1:5900 you@your-server
+# then point a VNC viewer at localhost:5900
+```
+
+If you are setting up the virtual display by hand instead of using `agy-at-home setup`:
+
 ```bash
 sudo apt install xvfb x11vnc
 mkdir -p ~/.config/systemd/user
@@ -229,15 +276,7 @@ systemctl --user daemon-reload
 systemctl --user enable --now agy-at-home-display
 ```
 
-Add `AGY_AT_HOME_DISPLAY=:99` to `~/.config/agy-at-home/config`. To view `:99` for sign-in over SSH:
-
-```bash
-# on the server
-x11vnc -display :99 -localhost -nopw -once &
-# on your own computer
-ssh -L 5900:127.0.0.1:5900 you@your-server
-# then point a VNC viewer at localhost:5900
-```
+Then add `AGY_AT_HOME_DISPLAY=:99` to `~/.config/agy-at-home/config`.
 
 #### Sign in to Google
 
