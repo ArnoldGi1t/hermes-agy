@@ -11,6 +11,7 @@ import platform
 import re
 import shlex
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -28,10 +29,42 @@ DEFAULT_CONNECTOR = "AGY at Home"
 DEFAULT_URL_PREFIX = "https://gemini.google.com"
 HEALTH_TIMEOUT_SECONDS = 180   # a brand-new tunnel hostname can take a couple of minutes to resolve
 POLL_INTERVAL_SECONDS = 2.0
+TAILSCALE_UP_TIMEOUT = 30.0
+TAILSCALE_UP_POLL = 1.0
+AGENT_WAIT_TIMEOUT = 10.0
+AGENT_HEALTH_TIMEOUT = 60.0
+AGENT_RETRY_HEALTH_TIMEOUT = 20.0   # second public check after bringing Tailscale back up
+AGENT_LIVE_TEST_TIMEOUT = 100
+
+EXIT_OK = 0
+EXIT_USAGE = 2
+EXIT_NEEDS_SUDO = 10
+EXIT_NEEDS_HUMAN = 11
+EXIT_AGENT_ERROR = 12
+
+_PLAIN_MODE = False
+
+
+class _AgentPause(Exception):
+    """Raised in agent mode when setup must stop for sudo (10) or a browser action (11)."""
+
+    def __init__(
+        self,
+        exit_code: int,
+        summary: str,
+        tell_user: list[str] | None = None,
+        *,
+        sudo_cmd: str = "",
+    ) -> None:
+        super().__init__(summary)
+        self.exit_code = exit_code
+        self.summary = summary
+        self.tell_user = list(tell_user or [])
+        self.sudo_cmd = sudo_cmd
 
 
 def _use_color() -> bool:
-    return sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+    return (not _PLAIN_MODE) and sys.stdout.isatty() and not os.environ.get("NO_COLOR")
 
 
 def _style(text: str, code: str) -> str:
@@ -59,18 +92,21 @@ def _dim(text: str) -> str:
 
 
 def ok_line(msg: str) -> None:
-    print(f"  {_green('✓')} {msg}")
+    prefix = "OK:" if _PLAIN_MODE else _green("✓")
+    print(f"  {prefix} {msg}")
 
 
 def fail_line(msg: str, fix: str = "") -> None:
-    print(f"  {_red('✗')} {msg}")
+    prefix = "FAIL:" if _PLAIN_MODE else _red("✗")
+    print(f"  {prefix} {msg}")
     for line in fix.splitlines():
         if line:
             print(f"    {line}")
 
 
 def warn_line(msg: str) -> None:
-    print(f"  {_yellow('!')} {msg}")
+    prefix = "WARN:" if _PLAIN_MODE else _yellow("!")
+    print(f"  {prefix} {msg}")
 
 
 def _config_dir() -> Path:
@@ -162,6 +198,7 @@ class SetupContext:
     state_path: Path
     config_path: Path
     yes: bool = False
+    agent: bool = False
     poll_interval: float = POLL_INTERVAL_SECONDS
     health_timeout: float = HEALTH_TIMEOUT_SECONDS
     input_fn: Callable[[str], str] = input
@@ -175,10 +212,14 @@ class SetupContext:
         save_state(self.state, self.state_path)
 
     def ask(self, prompt: str, default: str = "") -> str:
+        if self.agent:
+            return default
         raw = self.input_fn(prompt).strip()
         return raw if raw else default
 
     def confirm(self, prompt: str, default: bool = False, safe_for_yes: bool = True) -> bool:
+        if self.agent:
+            return default if safe_for_yes else False
         if self.yes and safe_for_yes:
             return default
         suffix = "[Y/n]" if default else "[y/N]"
@@ -188,7 +229,35 @@ class SetupContext:
         return raw in ("y", "yes")
 
     def wait_enter(self, prompt: str = "Press Enter to continue...") -> None:
+        if self.agent:
+            raise RuntimeError("cannot wait for interactive input in agent mode")
         self.input_fn(prompt)
+
+
+def _agent_redactor() -> Callable[[str], str]:
+    """Line filter for agent mode: drops any line that shows the server passphrase, even when an
+    older server/install.sh that ignores AGY_AT_HOME_AGENT prints it."""
+    def redact(line: str) -> str:
+        try:
+            secret = (config.server_state_dir() / "passphrase").read_text().strip()
+        except (OSError, ValueError):
+            secret = ""
+        if line.lstrip().lower().startswith("passphrase") or (secret and secret in line):
+            return "Passphrase: hidden (run 'agy-at-home server passphrase' in your own terminal to see it)\n"
+        return line
+    return redact
+
+
+def _run_sudo(
+    ctx: SetupContext | None,
+    cmd: list[str],
+    *,
+    reason: str,
+    confirm_fn: Callable[[str], bool] | None = None,
+) -> int:
+    if ctx is not None and ctx.agent:
+        return system.run_sudo(cmd, reason=reason, confirm_fn=confirm_fn, noninteractive=True)
+    return system.run_sudo(cmd, reason=reason, confirm_fn=confirm_fn)
 
 
 @dataclasses.dataclass
@@ -338,11 +407,20 @@ def _check_browser() -> tuple[bool, str]:
             name = json.loads(body).get("Browser", "browser")
         except ValueError:
             name = "browser"
-        return True, f"{name} listening on CDP port {config.CDP_PORT}"
+        return True, f"Browser: attached to a browser already listening on port {config.CDP_PORT} ({name})"
     binary = doctor._browser_binary()
     if not binary:
+        configured = (os.environ.get("AGY_AT_HOME_BROWSER") or "").strip()
+        if configured:
+            return False, f"configured browser {configured!r} (AGY_AT_HOME_BROWSER) was not found"
         return False, "no Chromium-based browser found (Chrome, Chromium, Brave, Edge, or Vivaldi)"
-    return True, f"browser ({binary})"
+    from agy_at_home import bridge
+    others = [p for p in bridge.installed_browsers() if os.path.realpath(p) != os.path.realpath(binary)]
+    msg = f"Browser: {binary}"
+    if others:
+        names = ", ".join(Path(p).name for p in others)
+        msg += f"\n    Other browsers installed ({names}); to pick another: agy-at-home config set AGY_AT_HOME_BROWSER <name>"
+    return True, msg
 
 
 def _check_xvfb() -> tuple[bool, str]:
@@ -409,6 +487,7 @@ class _InstallAction:
     display: str
     uses_sudo: bool
     run: Callable[[], int]
+    shell_cmd: str = ""
 
 
 def _build_install_actions(ctx: SetupContext, missing: set[str], pm: str) -> tuple[list[_InstallAction], list[str]]:
@@ -446,7 +525,8 @@ def _build_install_actions(ctx: SetupContext, missing: set[str], pm: str) -> tup
             actions.append(_InstallAction(
                 display="sudo apt-get update",
                 uses_sudo=True,
-                run=lambda: system.run_sudo(["apt-get", "update"], reason="refresh apt package lists"),
+                run=lambda: _run_sudo(ctx, ["apt-get", "update"], reason="refresh apt package lists"),
+                shell_cmd="sudo apt-get update",
             ))
         if need_nodesource:
             # Ensure curl is installed before downloading NodeSource if missing.
@@ -454,7 +534,8 @@ def _build_install_actions(ctx: SetupContext, missing: set[str], pm: str) -> tup
                 actions.append(_InstallAction(
                     display="sudo apt-get install -y curl",
                     uses_sudo=True,
-                    run=lambda: system.run_sudo(["apt-get", "install", "-y", "curl"], reason="install curl"),
+                    run=lambda: _run_sudo(ctx, ["apt-get", "install", "-y", "curl"], reason="install curl"),
+                    shell_cmd="sudo apt-get install -y curl",
                 ))
                 sys_pkgs = [p for p in sys_pkgs if p != "curl"]
 
@@ -464,12 +545,13 @@ def _build_install_actions(ctx: SetupContext, missing: set[str], pm: str) -> tup
                     dl = _curl_run(["curl", "-fsSL", "https://deb.nodesource.com/setup_22.x", "-o", str(script)])
                     if dl.returncode != 0:
                         return dl.returncode
-                    return system.run_sudo(["bash", str(script)], reason="add NodeSource 22.x apt repository")
+                    return _run_sudo(ctx, ["bash", str(script)], reason="add NodeSource 22.x apt repository")
 
             actions.append(_InstallAction(
                 display="curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash -",
                 uses_sudo=True,
                 run=_run_nodesource,
+                shell_cmd="curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash -",
             ))
             sys_pkgs.append("nodejs")
 
@@ -478,15 +560,17 @@ def _build_install_actions(ctx: SetupContext, missing: set[str], pm: str) -> tup
             save_arm_profile = "browser" in missing and not is_x86_64
 
             def _run_apt_pkgs(pkgs: list[str] = pkgs_copy, arm_prof: bool = save_arm_profile) -> int:
-                rc = system.run_sudo(["apt-get", "install", "-y", *pkgs], reason="install required system packages")
+                rc = _run_sudo(ctx, ["apt-get", "install", "-y", *pkgs], reason="install required system packages")
                 if rc == 0 and arm_prof:
                     _ensure_snap_profile_config(ctx)
                 return rc
 
+            cmd_str = "sudo apt-get install -y " + " ".join(pkgs_copy)
             actions.append(_InstallAction(
-                display="sudo apt-get install -y " + " ".join(pkgs_copy),
+                display=cmd_str,
                 uses_sudo=True,
                 run=_run_apt_pkgs,
+                shell_cmd=cmd_str,
             ))
 
         if need_chrome_deb:
@@ -502,27 +586,35 @@ def _build_install_actions(ctx: SetupContext, missing: set[str], pm: str) -> tup
                         return dl.returncode
                     os.chmod(td, 0o755)
                     os.chmod(deb, 0o644)
-                    return system.run_sudo(["apt-get", "install", "-y", str(deb)], reason="install Google Chrome")
+                    return _run_sudo(ctx, ["apt-get", "install", "-y", str(deb)], reason="install Google Chrome")
 
             actions.append(_InstallAction(
                 display="download Google Chrome .deb and run sudo apt-get install -y ./google-chrome-stable_current_amd64.deb",
                 uses_sudo=True,
                 run=_run_chrome_deb,
+                shell_cmd=(
+                    'd=$(mktemp -d) && chmod 755 "$d" && '
+                    "curl -fsSL https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb "
+                    '-o "$d/chrome.deb" && chmod 644 "$d/chrome.deb" && '
+                    'sudo apt-get install -y "$d/chrome.deb" && rm -rf "$d"'
+                ),
             ))
 
     elif pm == "dnf" and sys_pkgs:
         pkgs_copy = list(dict.fromkeys(sys_pkgs))
+        cmd_str = "sudo dnf install -y " + " ".join(pkgs_copy)
         actions.append(_InstallAction(
-            display="sudo dnf install -y " + " ".join(pkgs_copy),
+            display=cmd_str,
             uses_sudo=True,
-            run=lambda pkgs=pkgs_copy: system.run_sudo(["dnf", "install", "-y", *pkgs], reason="install required system packages"),
+            run=lambda pkgs=pkgs_copy: _run_sudo(ctx, ["dnf", "install", "-y", *pkgs], reason="install required system packages"),
+            shell_cmd=cmd_str,
         ))
 
     elif pm == "pacman" and sys_pkgs:
         pkgs_copy = list(dict.fromkeys(sys_pkgs))
 
         def _run_pacman(pkgs: list[str] = pkgs_copy) -> int:
-            rc = system.run_sudo(["pacman", "-S", "--needed", "--noconfirm", *pkgs], reason="install required system packages")
+            rc = _run_sudo(ctx, ["pacman", "-S", "--needed", "--noconfirm", *pkgs], reason="install required system packages")
             if rc != 0:
                 fail_line(
                     "pacman could not install the packages.",
@@ -530,18 +622,22 @@ def _build_install_actions(ctx: SetupContext, missing: set[str], pm: str) -> tup
                 )
             return rc
 
+        cmd_str = "sudo pacman -S --needed --noconfirm " + " ".join(pkgs_copy)
         actions.append(_InstallAction(
-            display="sudo pacman -S --needed --noconfirm " + " ".join(pkgs_copy),
+            display=cmd_str,
             uses_sudo=True,
             run=_run_pacman,
+            shell_cmd=cmd_str,
         ))
 
     elif pm == "zypper" and sys_pkgs:
         pkgs_copy = list(dict.fromkeys(sys_pkgs))
+        cmd_str = "sudo zypper --non-interactive install " + " ".join(pkgs_copy)
         actions.append(_InstallAction(
-            display="sudo zypper --non-interactive install " + " ".join(pkgs_copy),
+            display=cmd_str,
             uses_sudo=True,
-            run=lambda pkgs=pkgs_copy: system.run_sudo(["zypper", "--non-interactive", "install", *pkgs], reason="install required system packages"),
+            run=lambda pkgs=pkgs_copy: _run_sudo(ctx, ["zypper", "--non-interactive", "install", *pkgs], reason="install required system packages"),
+            shell_cmd=cmd_str,
         ))
 
     elif pm == "other":
@@ -562,12 +658,13 @@ def _build_install_actions(ctx: SetupContext, missing: set[str], pm: str) -> tup
         def _run_agent_browser() -> int:
             if _npm_prefix_writable():
                 return subprocess.run(["npm", "install", "-g", "agent-browser"]).returncode
-            return system.run_sudo(["npm", "install", "-g", "agent-browser"], reason="install agent-browser globally")
+            return _run_sudo(ctx, ["npm", "install", "-g", "agent-browser"], reason="install agent-browser globally")
 
         actions.append(_InstallAction(
             display=("npm install -g agent-browser" if npm_writable else "sudo npm install -g agent-browser (sudo only if npm global prefix isn't writable)"),
             uses_sudo=not npm_writable,
             run=_run_agent_browser,
+            shell_cmd=("npm install -g agent-browser" if npm_writable else "sudo npm install -g agent-browser"),
         ))
 
     if "uv" in missing:
@@ -587,6 +684,7 @@ def _build_install_actions(ctx: SetupContext, missing: set[str], pm: str) -> tup
             display="curl -LsSf https://astral.sh/uv/install.sh | sh",
             uses_sudo=False,
             run=_run_uv,
+            shell_cmd="curl -LsSf https://astral.sh/uv/install.sh | sh",
         ))
 
     return actions, manual
@@ -619,13 +717,41 @@ def run_requirements(ctx: SetupContext) -> None:
             return
 
         if prev_missing is not None and (prev_had_error or not (missing < prev_missing)):
-            if not ctx.confirm("Check again?", default=True, safe_for_yes=False):
+            if ctx.agent or not ctx.confirm("Check again?", default=True, safe_for_yes=False):
                 raise RuntimeError(f"missing requirements: {', '.join(sorted(missing))}")
             prev_missing = None
             prev_had_error = False
 
         pm = _detect_pkg_manager()
         actions, manual = _build_install_actions(ctx, missing, pm)
+
+        if ctx.agent:
+            sudo_actions = [a for a in actions if a.uses_sudo]
+            non_sudo_actions = [a for a in actions if not a.uses_sudo]
+            if sudo_actions and not system.can_sudo_noninteractive():
+                # Run any non-sudo actions that don't depend on missing curl first.
+                for act in non_sudo_actions:
+                    if shutil.which("curl") or "curl" not in (act.shell_cmd or act.display):
+                        act.run()
+                cmds = [a.shell_cmd or a.display for a in sudo_actions]
+                raise _AgentPause(
+                    EXIT_NEEDS_SUDO,
+                    "install missing packages",
+                    sudo_cmd=" && ".join(cmds),
+                )
+            if actions:
+                had_error = False
+                for act in actions:
+                    rc = act.run()
+                    if rc != 0:
+                        fail_line(f"Command failed (exit {rc}): {act.display}")
+                        had_error = True
+                prev_missing = set(missing)
+                prev_had_error = had_error
+                continue
+            if manual:
+                raise RuntimeError(f"missing requirements (install manually): {', '.join(sorted(missing))}")
+            raise RuntimeError(f"missing requirements: {', '.join(sorted(missing))}")
 
         if manual:
             print("\nInstall these manually:")
@@ -744,21 +870,271 @@ def parse_tailscale_status(raw_json: str) -> tuple[bool, str, str]:
     return True, dns, f"https://{dns}"
 
 
-def _tailscale_raw_status(ts: str) -> tuple[str, str]:
-    """Return (BackendState, dns_no_dot) from `tailscale status --json`."""
+def _tailscale_status_json(ts: str) -> dict[str, Any]:
+    """Return parsed JSON dict from `tailscale status --json`, or {} on error."""
     try:
         r = subprocess.run([ts, "status", "--json"], capture_output=True, text=True, timeout=15)
     except (OSError, subprocess.SubprocessError):
-        return "", ""
+        return {}
     if not r.stdout:
-        return "", ""
+        return {}
     try:
         data = json.loads(r.stdout)
     except ValueError:
-        return "", ""
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _tailscale_raw_status(ts: str) -> tuple[str, str]:
+    """Return (BackendState, dns_no_dot) from `tailscale status --json`."""
+    data = _tailscale_status_json(ts)
     backend = str(data.get("BackendState") or "")
     self_node = data.get("Self") or {}
-    dns = str(self_node.get("DNSName") or "").rstrip(".")
+    dns = str(self_node.get("DNSName") or "").rstrip(".") if isinstance(self_node, dict) else ""
+    return backend, dns
+
+
+def _tailscale_auth_url(ts: str) -> str:
+    """Return AuthURL from `tailscale status --json`, or '' if unset."""
+    data = _tailscale_status_json(ts)
+    return str(data.get("AuthURL") or "").strip()
+
+
+def _poll_tailscale_running(
+    ts: str,
+    *,
+    timeout_s: float | None = None,
+    poll_s: float | None = None,
+    wait_on_needs_login: bool = False,
+) -> tuple[str, str]:
+    """Poll `_tailscale_raw_status(ts)` until BackendState is 'Running' and DNSName is set."""
+    t_out = TAILSCALE_UP_TIMEOUT if timeout_s is None else timeout_s
+    p_int = TAILSCALE_UP_POLL if poll_s is None else poll_s
+    deadline = time.monotonic() + max(0.0, t_out)
+    while True:
+        backend, dns = _tailscale_raw_status(ts)
+        if backend == "Running" and dns:
+            return backend, dns
+        if backend == "NeedsLogin" and not wait_on_needs_login:
+            return backend, dns
+        if time.monotonic() >= deadline:
+            return backend, dns
+        # Keep waiting while Starting, Running (waiting for DNSName), or NeedsLogin (when requested)
+        if backend not in ("Starting", "Running", "NeedsLogin", "NoState", ""):
+            return backend, dns
+        time.sleep(min(p_int, max(0.01, deadline - time.monotonic())))
+
+
+class _Detached:
+    """A detached `tailscale` command started by an earlier or this agent-mode run.
+
+    Agent mode exits while `tailscale up` / `tailscale funnel` waits for the user, and the agent
+    reruns setup later. A rerun must not start a second command (that would replace the login or
+    approval link the user is already using), so the pid is kept next to the log and reused."""
+
+    def __init__(self, pid: int, log_path: Path, proc: subprocess.Popen | None = None) -> None:
+        self.pid = pid
+        self.log_path = log_path
+        self.proc = proc
+        self.reused = proc is None
+
+    def poll(self) -> int | None:
+        """Exit code, or None while running. A reused process's exit code is unknown: 0 then,
+        since callers check Tailscale's own state afterwards anyway."""
+        if self.proc is not None:
+            return self.proc.poll()
+        return None if _detached_alive(self.pid) else 0
+
+    def stop(self) -> None:
+        try:
+            if self.proc is not None:
+                self.proc.terminate()
+            elif _detached_alive(self.pid):
+                os.kill(self.pid, signal.SIGTERM)
+        except OSError:
+            pass
+        try:
+            self.log_path.with_suffix(".pid").unlink()
+        except OSError:
+            pass
+
+
+def _detached_alive(pid: int) -> bool:
+    """True if pid is a live tailscale process (not a reused pid of something else)."""
+    try:
+        cmdline = Path(f"/proc/{pid}/cmdline").read_bytes()
+    except OSError:
+        return False
+    return b"tailscale" in cmdline
+
+
+def _start_detached_logged(cmd: list[str], log_path: Path) -> _Detached:
+    """Start `cmd` detached in a new session, writing stdout+stderr to `log_path`, or reuse the
+    one an earlier run started if it is still running (its log is kept)."""
+    pid_path = log_path.with_suffix(".pid")
+    try:
+        old_pid = int(pid_path.read_text().strip())
+    except (OSError, ValueError):
+        old_pid = 0
+    if old_pid and _detached_alive(old_pid):
+        return _Detached(old_pid, log_path)
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    log_file = open(log_path, "w", encoding="utf-8")
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=log_file,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+    finally:
+        log_file.close()
+    try:
+        config.write_private(pid_path, f"{proc.pid}\n")
+    except OSError:
+        pass
+    return _Detached(proc.pid, log_path, proc)
+
+
+def _extract_tailscale_url(text: str) -> str:
+    m = re.search(r"https://login\.tailscale\.com/\S+", text)
+    return m.group(0).rstrip(".,);]") if m else ""
+
+
+def ensure_tailscale_running(
+    ts: str,
+    *,
+    use_sudo: bool = False,
+    ctx: SetupContext | None = None,
+    timeout_s: float | None = None,
+    poll_s: float | None = None,
+    check_daemon: bool = True,
+) -> tuple[str, str]:
+    """Ensure tailscaled is active and Tailscale BackendState is 'Running'.
+
+    - Starts tailscaled via sudo if inactive.
+    - If Stopped (or NoState), runs `tailscale up` and polls until Running + DNSName.
+    - If NeedsLogin, prints the login URL (AuthURL) and waits until Running (or pauses with exit 11 in agent mode).
+    Returns (BackendState, dns_no_dot).
+    """
+    is_agent = bool(ctx and ctx.agent)
+    me = system.current_user()
+    t_out = TAILSCALE_UP_TIMEOUT if timeout_s is None else timeout_s
+    p_int = TAILSCALE_UP_POLL if poll_s is None else poll_s
+
+    if check_daemon and not _tailscaled_active():
+        if is_agent and not system.can_sudo_noninteractive():
+            raise _AgentPause(
+                EXIT_NEEDS_SUDO,
+                "start tailscaled",
+                sudo_cmd="sudo systemctl enable --now tailscaled",
+            )
+        rc = _run_sudo(ctx, ["systemctl", "enable", "--now", "tailscaled"], reason="start tailscaled")
+        if rc != 0:
+            raise RuntimeError(f"failed to start tailscaled (exit {rc})")
+        _wait_tailscaled(ts)
+
+    backend, dns = _tailscale_raw_status(ts)
+    if backend == "Starting":
+        backend, dns = _poll_tailscale_running(ts, timeout_s=t_out, poll_s=p_int)
+    if backend == "Running" and dns:
+        return backend, dns
+
+    if is_agent:
+        if backend == "Running":
+            return backend, dns
+        auth_url = _tailscale_auth_url(ts) if backend == "NeedsLogin" else ""
+        if backend == "NeedsLogin" and auth_url:
+            raise _AgentPause(
+                EXIT_NEEDS_HUMAN,
+                "sign in to Tailscale",
+                tell_user=[f"open {auth_url} and sign in."],
+            )
+        if use_sudo and not system.can_sudo_noninteractive():
+            raise _AgentPause(
+                EXIT_NEEDS_SUDO,
+                "set Tailscale operator",
+                sudo_cmd=f"sudo tailscale set --operator={shlex.quote(me)}",
+            )
+        sudo = shutil.which("sudo") if use_sudo else None
+        up_cmd = [sudo, "-n", ts, "up"] if (use_sudo and sudo) else [ts, "up"]
+        log_path = config.CACHE_DIR / "tailscale-up.log"
+        proc = _start_detached_logged(up_cmd, log_path)
+        deadline = time.monotonic() + min(AGENT_WAIT_TIMEOUT, t_out)
+        step_poll = min(0.5, p_int)
+        while True:
+            backend, dns = _tailscale_raw_status(ts)
+            if backend == "Running" and dns:
+                return backend, dns
+            try:
+                log_text = log_path.read_text(errors="replace")
+            except OSError:
+                log_text = ""
+            if "access denied" in log_text.lower():
+                proc.stop()
+                raise _AgentPause(
+                    EXIT_NEEDS_SUDO,
+                    "set Tailscale operator",
+                    sudo_cmd=f"sudo tailscale set --operator={shlex.quote(me)}",
+                )
+            if "requires mentioning all non-default flags" in log_text.lower():
+                proc.stop()
+                raise RuntimeError(
+                    "tailscale up requires your existing non-default flags. "
+                    "Run the `tailscale up` command with your flags, then rerun setup."
+                )
+            auth_url = _tailscale_auth_url(ts) or _extract_tailscale_url(log_text)
+            if auth_url:
+                raise _AgentPause(
+                    EXIT_NEEDS_HUMAN,
+                    "sign in to Tailscale",
+                    tell_user=[f"open {auth_url} and sign in."],
+                )
+            rc_poll = proc.poll()
+            if rc_poll is not None and rc_poll != 0:
+                raise RuntimeError(f"tailscale up failed (exit {rc_poll})")
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(min(step_poll, max(0.01, deadline - time.monotonic())))
+        if backend == "Running":
+            return backend, dns
+        proc.stop()
+        raise _AgentPause(
+            EXIT_NEEDS_HUMAN,
+            "sign in to Tailscale",
+            tell_user=["run `tailscale up` in your own terminal and sign in to Tailscale."],
+        )
+
+    # Interactive mode: `tailscale up` prints the login link itself (also when NeedsLogin) and blocks
+    # until the user has signed in, so there is no time limit on the login.
+    if backend != "Running":
+        print("If a login link appears, open it in a browser and sign in; setup continues by itself.")
+        if use_sudo:
+            sudo = _ensure_sudo_for_streamed("run tailscale up")
+            up_cmd = [sudo, ts, "up"]
+        else:
+            up_cmd = [ts, "up"]
+        rc, out = system.run_streamed(up_cmd)
+        if rc != 0 and "access denied" in out.lower() and not use_sudo:
+            op_rc = _run_sudo(ctx, [ts, "set", f"--operator={me}"], reason=f"let {me} manage Tailscale without sudo")
+            if op_rc == 0:
+                rc, out = system.run_streamed([ts, "up"])
+        if rc != 0 and "requires mentioning all non-default flags" in out.lower():
+            raise RuntimeError(
+                "tailscale up requires your existing non-default flags. "
+                "Run the command Tailscale printed above, then rerun `agy-at-home setup`."
+            )
+        if rc != 0:
+            raise RuntimeError(f"tailscale up failed (exit {rc})")
+        backend, dns = _poll_tailscale_running(ts, timeout_s=t_out, poll_s=p_int)
+        if backend == "NeedsLogin":
+            auth_url = _tailscale_auth_url(ts)
+            if auth_url:
+                warn_line(f"Tailscale needs login: {auth_url}")
+                raise RuntimeError(f"Tailscale needs login — open {auth_url} and sign in, then rerun setup.")
+            raise RuntimeError("Tailscale needs login — run `tailscale up` and sign in, then rerun setup.")
+
     return backend, dns
 
 
@@ -864,7 +1240,9 @@ def _setup_tailscale(ctx: SetupContext, port: int) -> str | None:
     other_operator = bool(operator and operator != me)
     replace_operator = False
     if other_operator:
-        if ctx.confirm(f"Tailscale operator is currently '{operator}'. Replace it with '{me}'?", default=False):
+        if ctx.agent:
+            use_sudo_for_ts = True
+        elif ctx.confirm(f"Tailscale operator is currently '{operator}'. Replace it with '{me}'?", default=False):
             replace_operator = True
         else:
             use_sudo_for_ts = True
@@ -879,12 +1257,40 @@ def _setup_tailscale(ctx: SetupContext, port: int) -> str | None:
         root_steps.append(f"let {me} manage Tailscale without sudo")
 
     if root_steps:
-        prompt = f"Tailscale needs: {', '.join(root_steps)}. Run these with sudo now?"
-        if not ctx.confirm(prompt, default=True):
-            raise RuntimeError("Tailscale setup cancelled")
+        if ctx.agent:
+            if not system.can_sudo_noninteractive():
+                cmds: list[str] = []
+                if not ts:
+                    pm = _detect_pkg_manager()
+                    if pm == "pacman":
+                        cmds.append("sudo pacman -S --needed --noconfirm tailscale")
+                    else:
+                        if not shutil.which("curl"):
+                            curl_install = {
+                                "apt": "sudo apt-get update && sudo apt-get install -y curl",
+                                "dnf": "sudo dnf install -y curl",
+                                "zypper": "sudo zypper --non-interactive install curl",
+                            }.get(pm)
+                            if not curl_install:
+                                raise RuntimeError("curl is not installed (needed to download Tailscale). Install curl, then rerun setup.")
+                            cmds.append(curl_install)
+                        cmds.append("curl -fsSL https://tailscale.com/install.sh | sh")
+                if not ts_active:
+                    cmds.append("sudo systemctl enable --now tailscaled")
+                if want_operator:
+                    cmds.append(f"sudo tailscale set --operator={shlex.quote(me)}")
+                raise _AgentPause(
+                    EXIT_NEEDS_SUDO,
+                    "install and enable Tailscale",
+                    sudo_cmd=" && ".join(cmds),
+                )
+        else:
+            prompt = f"Tailscale needs: {', '.join(root_steps)}. Run these with sudo now?"
+            if not ctx.confirm(prompt, default=True):
+                raise RuntimeError("Tailscale setup cancelled")
         if not ts:
             if _detect_pkg_manager() == "pacman":
-                rc = system.run_sudo(["pacman", "-S", "--needed", "--noconfirm", "tailscale"], reason="install Tailscale")
+                rc = _run_sudo(ctx, ["pacman", "-S", "--needed", "--noconfirm", "tailscale"], reason="install Tailscale")
             else:
                 if not shutil.which("curl"):
                     raise RuntimeError("curl is not installed (required to download Tailscale). Install curl and rerun setup.")
@@ -894,14 +1300,16 @@ def _setup_tailscale(ctx: SetupContext, port: int) -> str | None:
                     dl = _curl_run(["curl", "-fsSL", "https://tailscale.com/install.sh", "-o", str(script)])
                     if dl.returncode != 0:
                         raise RuntimeError(f"Tailscale download failed (curl exit {dl.returncode})")
-                    rc = subprocess.run(["sh", str(script)]).returncode
+                    # Agent mode: no stdin, so a sudo inside the installer can't sit waiting for a password.
+                    rc = subprocess.run(["sh", str(script)],
+                                        stdin=subprocess.DEVNULL if ctx.agent else None).returncode
             if rc != 0:
                 raise RuntimeError(f"Tailscale install failed (exit {rc})")
             ts = shutil.which("tailscale")
             if not ts:
                 raise RuntimeError("tailscale binary not found after installation")
         if not ts_active:
-            rc = system.run_sudo(["systemctl", "enable", "--now", "tailscaled"], reason="start tailscaled")
+            rc = _run_sudo(ctx, ["systemctl", "enable", "--now", "tailscaled"], reason="start tailscaled")
             if rc != 0:
                 raise RuntimeError(f"failed to start tailscaled (exit {rc})")
             _wait_tailscaled(ts)
@@ -910,41 +1318,27 @@ def _setup_tailscale(ctx: SetupContext, port: int) -> str | None:
             if operator == me:
                 want_operator = False
             elif operator and operator != me:
-                if ctx.confirm(f"Tailscale operator is currently '{operator}'. Replace it with '{me}'?", default=False):
+                if not ctx.agent and ctx.confirm(f"Tailscale operator is currently '{operator}'. Replace it with '{me}'?", default=False):
                     want_operator = True
                 else:
                     want_operator = False
                     use_sudo_for_ts = True
         if want_operator:
-            rc = system.run_sudo([ts, "set", f"--operator={me}"], reason=f"let {me} manage Tailscale without sudo")
+            rc = _run_sudo(ctx, [ts, "set", f"--operator={me}"], reason=f"let {me} manage Tailscale without sudo")
             if rc != 0:
                 warn_line("Could not set Tailscale operator; using sudo for Tailscale commands.")
                 use_sudo_for_ts = True
 
     assert ts is not None
-    backend, dns = _tailscale_raw_status(ts)
-    if backend != "Running":
-        print("If a login link appears, open it in a browser and sign in; setup continues by itself.")
-        if use_sudo_for_ts:
-            sudo = _ensure_sudo_for_streamed("run tailscale up")
-            up_cmd = [sudo, ts, "up"]
-        else:
-            up_cmd = [ts, "up"]
-        rc, out = system.run_streamed(up_cmd)
-        if rc != 0 and "access denied" in out.lower() and not use_sudo_for_ts:
-            op_rc = system.run_sudo([ts, "set", f"--operator={me}"], reason=f"let {me} manage Tailscale without sudo")
-            if op_rc == 0:
-                rc, out = system.run_streamed([ts, "up"])
-        if rc != 0 and "requires mentioning all non-default flags" in out.lower():
-            raise RuntimeError(
-                "tailscale up requires your existing non-default flags. "
-                "Run the command Tailscale printed above, then rerun `agy-at-home setup`."
-            )
-        if rc != 0:
-            raise RuntimeError(f"tailscale up failed (exit {rc})")
-        backend, dns = _tailscale_raw_status(ts)
+    backend, dns = ensure_tailscale_running(ts, use_sudo=use_sudo_for_ts, ctx=ctx, check_daemon=False)
 
     while backend == "Running" and not dns:
+        if ctx.agent:
+            raise _AgentPause(
+                EXIT_NEEDS_HUMAN,
+                "enable MagicDNS and HTTPS Certificates in Tailscale",
+                tell_user=["open https://login.tailscale.com/admin/dns and enable MagicDNS and HTTPS Certificates."],
+            )
         warn_line("Tailscale is running, but MagicDNS / HTTPS certificates are off.")
         print("  Enable MagicDNS and HTTPS Certificates at: https://login.tailscale.com/admin/dns")
         ctx.wait_enter("Press Enter after enabling MagicDNS and HTTPS to re-check... ")
@@ -955,14 +1349,25 @@ def _setup_tailscale(ctx: SetupContext, port: int) -> str | None:
 
     ok_line(f"Tailscale machine: {dns}")
 
-    if use_sudo_for_ts:
-        _ensure_sudo_for_streamed("read Tailscale's serve status")
-        raw_serve = system.tailscale_serve_status(use_sudo=True)
+    if ctx.agent:
+        raw_serve = system.tailscale_serve_status(use_sudo=use_sudo_for_ts)
+        if not raw_serve.strip() and not use_sudo_for_ts:
+            raw_serve = system.tailscale_serve_status(use_sudo=True)
+        if not raw_serve.strip() and not system.can_sudo_noninteractive():
+            raise _AgentPause(
+                EXIT_NEEDS_SUDO,
+                "read Tailscale serve status",
+                sudo_cmd=f"sudo tailscale set --operator={shlex.quote(me)}",
+            )
     else:
-        raw_serve = system.tailscale_serve_status()
-    if not raw_serve.strip() and not use_sudo_for_ts and shutil.which("sudo"):
-        _ensure_sudo_for_streamed("read Tailscale's serve status")
-        raw_serve = system.tailscale_serve_status(use_sudo=True)
+        if use_sudo_for_ts:
+            _ensure_sudo_for_streamed("read Tailscale's serve status")
+            raw_serve = system.tailscale_serve_status(use_sudo=True)
+        else:
+            raw_serve = system.tailscale_serve_status()
+        if not raw_serve.strip() and not use_sudo_for_ts and shutil.which("sudo"):
+            _ensure_sudo_for_streamed("read Tailscale's serve status")
+            raw_serve = system.tailscale_serve_status(use_sudo=True)
     if not raw_serve.strip():
         raise RuntimeError(
             "Could not read `tailscale serve status --json`; refusing to assume Funnel ports are free."
@@ -986,6 +1391,8 @@ def _setup_tailscale(ctx: SetupContext, port: int) -> str | None:
         for p in system.FUNNEL_HTTPS_PORTS:
             print(f"    :{p}  {_describe_funnel_port(parsed[p])}")
         print("  Setup will not reset your existing Tailscale Funnel/Serve config.")
+        if ctx.agent:
+            raise RuntimeError("no free Tailscale Funnel HTTPS port (443, 8443, 10000)")
         choice = ctx.ask("Type c to choose another tunnel option (or press Enter to stop): ", default="").lower()
         if choice in ("c", "choose"):
             return None
@@ -994,6 +1401,50 @@ def _setup_tailscale(ctx: SetupContext, port: int) -> str | None:
     url = system.funnel_url(dns, hp)
     if action == "reuse":
         ok_line(f"Tailscale Funnel already on -> {url}")
+    elif ctx.agent:
+        if use_sudo_for_ts and not system.can_sudo_noninteractive():
+            raise _AgentPause(
+                EXIT_NEEDS_SUDO,
+                "enable Tailscale Funnel",
+                sudo_cmd=f"sudo tailscale set --operator={shlex.quote(me)}",
+            )
+        sudo = shutil.which("sudo") if use_sudo_for_ts else None
+        f_cmd = [sudo, "-n", ts, "funnel", "--bg", f"--https={hp}", str(port)] if (use_sudo_for_ts and sudo) else [ts, "funnel", "--bg", f"--https={hp}", str(port)]
+        log_path = config.CACHE_DIR / "tailscale-funnel.log"
+        proc = _start_detached_logged(f_cmd, log_path)
+        deadline = time.monotonic() + AGENT_WAIT_TIMEOUT
+        while True:
+            rc_f = proc.poll()
+            try:
+                log_text = log_path.read_text(errors="replace")
+            except OSError:
+                log_text = ""
+            if rc_f == 0:
+                ok_line(f"Tailscale Funnel enabled -> {url}")
+                break
+            if "access denied" in log_text.lower():
+                proc.stop()
+                raise _AgentPause(
+                    EXIT_NEEDS_SUDO,
+                    "set Tailscale operator",
+                    sudo_cmd=f"sudo tailscale set --operator={shlex.quote(me)}",
+                )
+            funnel_url_link = _extract_tailscale_url(log_text)
+            if funnel_url_link:
+                raise _AgentPause(
+                    EXIT_NEEDS_HUMAN,
+                    "enable Tailscale Funnel",
+                    tell_user=[f"open {funnel_url_link} and approve Tailscale Funnel."],
+                )
+            if rc_f is not None:
+                raise RuntimeError(f"tailscale funnel failed (exit {rc_f})")
+            if time.monotonic() >= deadline:
+                raise _AgentPause(
+                    EXIT_NEEDS_HUMAN,
+                    "enable Tailscale Funnel",
+                    tell_user=[f"enable Tailscale Funnel for your tailnet (or check {log_path})."],
+                )
+            time.sleep(min(0.5, max(0.01, deadline - time.monotonic())))
     else:
         print("If Tailscale prints a link to enable Funnel for your tailnet, open it and approve; setup continues by itself.")
         print(_dim("  (An admin may need to approve; if you can't, Ctrl+C and run `agy-at-home setup --from access_url`, type c, and pick another option.)"))
@@ -1004,7 +1455,7 @@ def _setup_tailscale(ctx: SetupContext, port: int) -> str | None:
             f_cmd = [ts, "funnel", "--bg", f"--https={hp}", str(port)]
         rc, out = system.run_streamed(f_cmd)
         if rc != 0 and "access denied" in out.lower() and not use_sudo_for_ts:
-            op_rc = system.run_sudo([ts, "set", f"--operator={me}"], reason=f"let {me} manage Tailscale without sudo")
+            op_rc = _run_sudo(ctx, [ts, "set", f"--operator={me}"], reason=f"let {me} manage Tailscale without sudo")
             if op_rc == 0:
                 rc, out = system.run_streamed([ts, "funnel", "--bg", f"--https={hp}", str(port)])
         if rc != 0:
@@ -1018,7 +1469,8 @@ def _setup_tailscale(ctx: SetupContext, port: int) -> str | None:
             old_target = system.proxy_target_port(old_fp.handlers["/"])
             if old_target is not None and (old_target in owned or old_target == port):
                 if use_sudo_for_ts:
-                    rc_off = system.run_sudo(
+                    rc_off = _run_sudo(
+                        ctx,
                         [ts, "funnel", f"--https={prev_hp}", "off"],
                         reason=f"turn off previous Tailscale Funnel on :{prev_hp}",
                     )
@@ -1040,6 +1492,37 @@ def _setup_tailscale(ctx: SetupContext, port: int) -> str | None:
 
 
 def _setup_cloudflare_named(ctx: SetupContext, port: int) -> tuple[str, str]:
+    if ctx.agent:
+        if not shutil.which("cloudflared"):
+            raise _AgentPause(
+                EXIT_NEEDS_HUMAN,
+                "install cloudflared",
+                tell_user=[
+                    "install cloudflared from https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/",
+                ],
+            )
+        cf_dir = Path.home() / ".cloudflared"
+        cfg_path = Path(ctx.answers.get("tunnel_config") or (cf_dir / "agy-at-home.yml"))
+        if cfg_path.is_file():
+            text = cfg_path.read_text(errors="replace")
+            m = re.search(r"hostname:\s*(\S+)", text)
+            if m:
+                host = m.group(1).strip()
+                updated = re.sub(r"service:\s*http://127\.0\.0\.1:\d+", f"service: http://127.0.0.1:{port}", text)
+                if updated != text:
+                    config.write_private(cfg_path, updated)
+                url = f"https://{host}"
+                ok_line(f"Using Cloudflare tunnel config {cfg_path} ({url})")
+                return url, str(cfg_path)
+        raise _AgentPause(
+            EXIT_NEEDS_HUMAN,
+            "configure Cloudflare named tunnel",
+            tell_user=[
+                "run: cloudflared tunnel login && cloudflared tunnel create agy-at-home && cloudflared tunnel route dns agy-at-home <your-hostname>",
+                f"and create {cf_dir / 'agy-at-home.yml'} pointing at http://127.0.0.1:{port} (see docs/server.md).",
+            ],
+        )
+
     while not shutil.which("cloudflared"):
         fail_line(
             "cloudflared is not installed",
@@ -1157,10 +1640,27 @@ def check_public_url(ctx: SetupContext) -> tuple[bool, str]:
     url = ctx.answers.get("public_url", "")
     if not url.startswith("https://"):
         return False, "public URL not configured"
-    if ctx.answers.get("tunnel_type") == "cloudflare":
+    tunnel_type = ctx.answers.get("tunnel_type", "")
+    if tunnel_type == "cloudflare":
         cfg = ctx.answers.get("tunnel_config", "")
         if not cfg or not Path(cfg).is_file():
             return False, f"cloudflared config missing: {cfg}"
+    elif tunnel_type == "tailscale":
+        ts = shutil.which("tailscale")
+        if not ts:
+            return False, "tailscale is not installed"
+        backend, dns = _tailscale_raw_status(ts)
+        if backend != "Running":
+            return False, f"Tailscale is {backend or 'not running'} (run `tailscale up`)"
+        if not dns:
+            return False, "Tailscale has no DNSName (enable MagicDNS / HTTPS)"
+        raw_serve = system.tailscale_serve_status(use_sudo=False)
+        if not raw_serve.strip():
+            raw_serve = system.tailscale_serve_status(use_sudo=True)   # uses sudo -n, never prompts
+        if raw_serve.strip():
+            port = _current_port(ctx)
+            if not system.find_our_funnel_ports(raw_serve, dns, port):
+                return False, f"Tailscale Funnel mapping for port {port} is missing"
     return True, url
 
 
@@ -1254,6 +1754,22 @@ def run_access_url(ctx: SetupContext) -> None:
 
     prev_mode = ctx.answers.get("access_mode")
     prev_tunnel = ctx.answers.get("tunnel_type")
+
+    if ctx.agent:
+        if not prev_mode:
+            ctx.answers["access_mode"] = "full"
+            ctx.answers["workspace"] = ""
+        tunnel = prev_tunnel or "tailscale"
+        if tunnel == "cloudflare":
+            url, cfg_path = _setup_cloudflare_named(ctx, port)
+            ctx.answers.update({"tunnel_type": "cloudflare", "public_url": url, "tunnel_config": cfg_path, "ngrok_domain": ""})
+        else:
+            url = _setup_tailscale(ctx, port)
+            if url is None:
+                raise RuntimeError("no free Tailscale Funnel HTTPS port (443, 8443, 10000)")
+            ctx.answers.update({"tunnel_type": "tailscale", "public_url": url, "tunnel_config": "", "ngrok_domain": ""})
+        return
+
     has_non_default = bool((prev_mode and prev_mode != "full") or (prev_tunnel and prev_tunnel != "tailscale"))
 
     if has_non_default:
@@ -1395,6 +1911,8 @@ def _build_server_install_cmd(ctx: SetupContext, server_dir: Path) -> list[str]:
 def run_server(ctx: SetupContext) -> None:
     server_dir = _find_server_dir(ctx)
     while server_dir is None:
+        if ctx.agent:
+            raise RuntimeError("server/ folder not found; set AGY_AT_HOME_SERVER_DIR in ~/.config/agy-at-home/config")
         raw = ctx.ask("Path to the agy-at-home server/ folder: ")
         cand = Path(raw).expanduser()
         if (cand / "install.sh").is_file():
@@ -1427,11 +1945,16 @@ def run_server(ctx: SetupContext) -> None:
         cmd = _build_server_install_cmd(ctx, server_dir)
         print(f"Running: {' '.join(cmd)}")
         env = dict(os.environ, PORT=str(port), AGY_AT_HOME_SETUP="1")
+        if ctx.agent:
+            env["AGY_AT_HOME_AGENT"] = "1"   # server/install.sh then hides the passphrase
         local_bin = str(Path.home() / ".local" / "bin")   # where uv's installer puts it, maybe not on PATH yet
         if local_bin not in env.get("PATH", "").split(":"):
             env["PATH"] = local_bin + ":" + env.get("PATH", "")
         attempt_since = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        rc, out = system.run_streamed(cmd, env=env)
+        if ctx.agent:
+            rc, out = system.run_streamed(cmd, env=env, redact=_agent_redactor())
+        else:
+            rc, out = system.run_streamed(cmd, env=env)
         if rc != 0:
             journal = _get_server_journal(30, since=attempt_since)
             port_conflict = (
@@ -1486,18 +2009,36 @@ def run_server(ctx: SetupContext) -> None:
                 continue
             raise RuntimeError("local server health check failed")
 
+        if ctx.answers.get("tunnel_type") == "tailscale":
+            ts = shutil.which("tailscale")
+            if ts:
+                ensure_tailscale_running(ts, ctx=ctx)
+
         pub_health = f"{public_url.rstrip('/')}/health"
+        pub_timeout = min(ctx.health_timeout, AGENT_HEALTH_TIMEOUT) if ctx.agent else ctx.health_timeout
+        ts_retried = False
         while True:   # the server is fine at this point; only the public route is retried
-            ok_pub, code, body = _wait_health(pub_health, proxy=True, timeout_s=ctx.health_timeout,
+            ok_pub, code, body = _wait_health(pub_health, proxy=True, timeout_s=pub_timeout,
                                               poll_s=ctx.poll_interval)
             if ok_pub:
                 ok_line(f"Public URL healthy ({pub_health})")
                 break
+            if ctx.answers.get("tunnel_type") == "tailscale" and not ts_retried:
+                ts = shutil.which("tailscale")
+                if ts:
+                    backend, _ = _tailscale_raw_status(ts)
+                    if backend != "Running":
+                        ts_retried = True
+                        if ctx.agent:   # keep the whole run inside an agent's command time limit
+                            pub_timeout = min(pub_timeout, AGENT_RETRY_HEALTH_TIMEOUT)
+                        warn_line(f"Tailscale is {backend or 'not running'}; bringing it up and retrying public URL check...")
+                        ensure_tailscale_running(ts, ctx=ctx)
+                        continue
             fail_line(
                 f"Public URL did not answer at {pub_health} ({code or body})",
                 "Check that your tunnel or reverse proxy is running and DNS has propagated.",
             )
-            if not ctx.confirm("Retry the public URL check?", default=True, safe_for_yes=False):
+            if ctx.agent or not ctx.confirm("Retry the public URL check?", default=True, safe_for_yes=False):
                 raise RuntimeError("public URL health check failed")
         break
 
@@ -1513,10 +2054,17 @@ def run_server(ctx: SetupContext) -> None:
     if linger_on:
         ok_line("systemd linger is enabled (server stays running after logout/reboot)")
     elif user and shutil.which("loginctl"):
-        rc = system.run_sudo(
+        if ctx.agent and not system.can_sudo_noninteractive():
+            raise _AgentPause(
+                EXIT_NEEDS_SUDO,
+                "enable systemd linger",
+                sudo_cmd=f"sudo loginctl enable-linger {shlex.quote(user)}",
+            )
+        rc = _run_sudo(
+            ctx,
             ["loginctl", "enable-linger", user],
             reason="keep the server running after you log out or reboot",
-            confirm_fn=lambda prompt: ctx.confirm(prompt, default=True),
+            confirm_fn=None if ctx.agent else (lambda prompt: ctx.confirm(prompt, default=True)),
         )
         if rc == 0:
             ok_line("systemd linger enabled (server stays running after logout/reboot)")
@@ -1655,8 +2203,11 @@ def run_sign_in(ctx: SetupContext) -> None:
             try:
                 headless_display = _ensure_headless_display(ctx)
                 ok_line(f"Virtual display ready on {headless_display}")
-                _print_vnc_hint(headless_display)
+                if not ctx.agent:
+                    _print_vnc_hint(headless_display)
             except Exception as e:
+                if ctx.agent:
+                    raise RuntimeError(f"Could not start virtual display: {e}") from e
                 fail_line(f"Could not start virtual display: {e}")
                 ctx.wait_enter("Fix the display issue and press Enter to retry... ")
                 continue
@@ -1665,6 +2216,8 @@ def run_sign_in(ctx: SetupContext) -> None:
             bridge.ensure_browser()
             ok_line("Bridge browser is running")
         except Exception as e:
+            if ctx.agent:
+                raise RuntimeError(f"Could not start the bridge browser: {e}") from e
             fail_line(f"Could not start the bridge browser: {e}")
             if headless_display or _is_headless():
                 _print_vnc_hint(headless_display or system.DISPLAY_NUM)
@@ -1672,8 +2225,43 @@ def run_sign_in(ctx: SetupContext) -> None:
             continue
 
         _open_url_in_bridge_browser("https://gemini.google.com")
-        email = ""
         detected = bridge.detect_signed_in_account()
+
+        if ctx.agent:
+            preferred = ctx.answers.get("account") or os.environ.get("AGY_AT_HOME_ACCOUNT", "")
+            email = preferred or (detected or "")
+            if not email or not detected:
+                tell = [
+                    "sign in to Google in the browser window that just opened (https://gemini.google.com).",
+                    "Use a personal Google account (18+, US, Gemini Apps History on, English).",
+                ]
+                if headless_display or _is_headless():
+                    disp = headless_display or os.environ.get("AGY_AT_HOME_DISPLAY") or system.DISPLAY_NUM
+                    tell.append(
+                        f"Headless display {disp}: run `x11vnc -display {disp} -localhost -nopw -once &` "
+                        "and tunnel port 5900 over SSH to view it."
+                    )
+                raise _AgentPause(EXIT_NEEDS_HUMAN, "sign in to Google", tell_user=tell)
+            print(f"Using Google account: {email} (to change, rerun with --account EMAIL)")
+            try:
+                probe = bridge.probe_account(email, connector)
+            except Exception as e:
+                raise _AgentPause(
+                    EXIT_NEEDS_HUMAN,
+                    "sign in to Google",
+                    tell_user=[
+                        f"sign in to {email} in the browser window (https://gemini.google.com).",
+                        f"(Account check failed: {e})",
+                    ],
+                ) from e
+            shown = probe.get("account") or email
+            ok_line(f"Verified Google account: {shown}")
+            ctx.answers["account"] = email
+            ctx.answers["probe"] = probe
+            config.set_config_value("AGY_AT_HOME_ACCOUNT", email, path=ctx.config_path)
+            return
+
+        email = ""
         if detected:
             if ctx.confirm(f"Signed in as {detected}. Use this account?", default=True):
                 email = detected
@@ -1898,15 +2486,69 @@ def run_connector(ctx: SetupContext) -> None:
 
     state_dir = config.server_state_dir()
     oauth_path = state_dir / "oauth.json"
-    passphrase = _read_passphrase(state_dir)
     account = ctx.answers.get("account") or os.environ.get("AGY_AT_HOME_ACCOUNT", "")
     connector_name = ctx.answers.get("connector") or os.environ.get("AGY_AT_HOME_CONNECTOR") or DEFAULT_CONNECTOR
     probe = ctx.answers.get("probe") or {}
     url_prefix = probe.get("url_prefix") or DEFAULT_URL_PREFIX
     public_url = ctx.answers.get("public_url") or config.server_install().get("env", {}).get("PUBLIC_URL", "")
     mcp_url = f"{public_url.rstrip('/')}/mcp"
+    connectors_url = f"{url_prefix.rstrip('/')}/customize/connectors"
 
     initial_refresh, initial_clients = _read_oauth_ids(oauth_path)
+
+    if ctx.agent:
+        baseline = ctx.answers.get("connector_baseline_clients")
+        has_new_client = isinstance(baseline, list) and bool(initial_clients - set(baseline))
+        if has_new_client or (initial_refresh and baseline is None):
+            try:
+                checked = bridge.probe_account(account, connector_name)
+                ctx.answers["probe"] = checked
+            except Exception as e:
+                checked = {}
+                warn_line(f"Could not verify connector in Gemini ({e})")
+            if checked.get("connector"):
+                ok_line(f'"{connector_name}" is connected in Gemini')
+                ctx.answers["connector"] = connector_name
+                ctx.answers.pop("connector_baseline_clients", None)
+                return
+            if has_new_client:
+                raise _AgentPause(
+                    EXIT_NEEDS_HUMAN,
+                    "finish adding the connector in Gemini",
+                    tell_user=[
+                        f'Gemini authorized your server, but "{connector_name}" was not found in Gemini\'s @ menu yet.',
+                        f'Open {connectors_url} and make sure the custom app is saved with App name: {connector_name}',
+                    ],
+                )
+
+        if baseline is None:
+            ctx.answers["connector_baseline_clients"] = sorted(initial_clients)
+            ctx.save()
+
+        opened = _open_url_in_bridge_browser(connectors_url)
+        copied = _copy_to_clipboard(mcp_url)
+        open_note = (
+            f"the Connectors page is open in the browser window ({connectors_url})."
+            if opened
+            else f"open {connectors_url} in the bridge browser (account {account})."
+        )
+        url_note = f"{mcp_url} (copied to clipboard)" if copied else mcp_url
+        raise _AgentPause(
+            EXIT_NEEDS_HUMAN,
+            "add the custom connector in Gemini",
+            tell_user=[
+                open_note,
+                '1. Click "+" (Create custom app) at the top right.',
+                f'2. MCP Server URL: {url_note}, then click "Next".',
+                '3. Tick "I understand and accept...", then click "Connect".',
+                '4. Click "Agree and continue".',
+                '5. Passphrase: run `agy-at-home server passphrase` in your own terminal to view it, enter it, then click "Authorize".',
+                f'6. App name: {connector_name}, then click "Connect".',
+                f'Optional: under Custom apps -> {connector_name} -> Available actions, set "Read only" and "Write / delete" to "Allow".',
+            ],
+        )
+
+    passphrase = _read_passphrase(state_dir)
     if initial_refresh:
         if ctx.confirm("Gemini is already connected to this server. Keep it?", default=True):
             try:
@@ -1921,7 +2563,6 @@ def run_connector(ctx: SetupContext) -> None:
                 return
             warn_line(f'"{connector_name}" was not found in Gemini; continuing with the full connection flow.')
 
-    connectors_url = f"{url_prefix.rstrip('/')}/customize/connectors"
     opened = _open_url_in_bridge_browser(connectors_url)
     copied = _copy_to_clipboard(mcp_url)
 
@@ -1967,7 +2608,7 @@ def run_live_test(ctx: SetupContext) -> None:
     while True:
         print("Running live end-to-end test (same as `agy-at-home doctor --live`)...")
         report = doctor.Report()
-        doctor.live_test(report, bridge_ok=True)
+        doctor.live_test(report, bridge_ok=True, timeout=AGENT_LIVE_TEST_TIMEOUT if ctx.agent else 300)
         if report.fails == 0:
             ok_line("Live test passed!")
             break
@@ -1976,7 +2617,7 @@ def run_live_test(ctx: SetupContext) -> None:
             'If Gemini kept asking for permission, set the app\'s "Available actions" to "Allow" '
             '(Customize → Connectors → Custom apps → the app).',
         )
-        if not ctx.confirm("Retry live test?", default=True, safe_for_yes=False):
+        if ctx.agent or not ctx.confirm("Retry live test?", default=True, safe_for_yes=False):
             raise RuntimeError("live test failed")
 
     print()
@@ -2034,6 +2675,63 @@ def _resolve_step_index(token: str) -> int | None:
     return None
 
 
+def _step_needs_human(step_name: str, done: bool) -> bool:
+    if done:
+        return False
+    if step_name in ("access_url", "sign_in", "connector"):
+        return True
+    if step_name == "requirements":
+        return not system.can_sudo_noninteractive()
+    return False
+
+
+def build_status_dict(state: dict[str, Any], state_path: Path, config_path: Path) -> dict[str, Any]:
+    """Build machine-readable setup status for `--status --json`."""
+    ctx = SetupContext(state=state, state_path=state_path, config_path=config_path, agent=True)
+    state_done = set(state.get("done") or [])
+    steps_out: list[dict[str, Any]] = []
+    next_step: str | None = None
+    next_needs_human = False
+
+    for i, step in enumerate(STEPS, 1):
+        try:
+            passed, msg = step.check(ctx)
+        except Exception as e:
+            passed, msg = False, str(e)
+        is_done = (step.name in state_done) and bool(passed)
+        needs_human = _step_needs_human(step.name, is_done)
+        steps_out.append({
+            "index": i,
+            "name": step.name,
+            "title": step.title,
+            "done": is_done,
+            "message": msg,
+            "needs_human": needs_human,
+        })
+        if next_step is None and not is_done:
+            next_step = step.name
+            next_needs_human = needs_human
+
+    answers = state.get("answers") or {}
+    safe_answers = {
+        k: answers[k]
+        for k in ("access_mode", "workspace", "tunnel_type", "public_url", "port", "account", "model", "connector")
+        if answers.get(k) not in (None, "")
+    }
+    return {
+        "version": VERSION,
+        "completed": next_step is None and bool(state.get("completed")),
+        "steps": steps_out,
+        "next_step": next_step,
+        "needs_human": next_needs_human,
+        "answers": safe_answers,
+    }
+
+
+def print_status_json(state: dict[str, Any], state_path: Path, config_path: Path) -> None:
+    print(json.dumps(build_status_dict(state, state_path, config_path), indent=2))
+
+
 def print_status(state: dict[str, Any]) -> None:
     done = set(state.get("done") or [])
     print(f"agy-at-home {VERSION} setup status:")
@@ -2061,12 +2759,45 @@ def _print_overview() -> None:
     print('Ctrl+C any time; run "agy-at-home setup" again to continue.')
 
 
+def _print_agent_pause(idx: int, total: int, step: Step, pause: _AgentPause) -> None:
+    print()
+    if pause.exit_code == EXIT_NEEDS_SUDO:
+        print("AGY-AT-HOME SETUP: NEEDS SUDO")
+        print(f"Step {idx}/{total} {step.name}: {pause.summary}")
+        print("Tell the user: run this command in your own terminal:")
+        print(pause.sudo_cmd)
+    else:
+        print("AGY-AT-HOME SETUP: WAITING FOR YOU")
+        print(f"Step {idx}/{total} {step.name}: {pause.summary}")
+        if pause.tell_user:
+            print(f"Tell the user: {pause.tell_user[0]}")
+            for extra in pause.tell_user[1:]:
+                print(f"  {extra}")
+    print("Then run again: agy-at-home setup --agent")
+
+
+def _print_agent_error(idx: int, total: int, step: Step, err: Exception) -> None:
+    print()
+    print("AGY-AT-HOME SETUP: ERROR")
+    print(f"Step {idx}/{total} {step.name}: {err}")
+    print("Run: agy-at-home doctor")
+
+
+def _env_agent_enabled() -> bool:
+    return os.environ.get("AGY_AT_HOME_AGENT", "").strip().lower() in ("1", "true", "yes")
+
+
 def run_setup(
     *,
     restart: bool = False,
     from_step: str | None = None,
     status_only: bool = False,
+    status_json: bool = False,
     yes: bool = False,
+    agent: bool | None = None,
+    tunnel: str | None = None,
+    account: str | None = None,
+    port: int | None = None,
     state_path: Path | None = None,
     config_path: Path | None = None,
     poll_interval: float = POLL_INTERVAL_SECONDS,
@@ -2083,14 +2814,20 @@ def run_setup(
     state = load_state(s_path)
 
     if status_only:
-        print_status(state)
+        if status_json:
+            print_status_json(state, s_path, c_path)
+        else:
+            print_status(state)
         return 0
 
-    tty = sys.stdin.isatty() if is_tty is None else is_tty
-    if not tty:
-        print_status(state)
-        print('\nRun "agy-at-home setup" in an interactive terminal.', file=sys.stderr)
-        return 2
+    agent_mode = _env_agent_enabled() if agent is None else bool(agent)
+
+    if not agent_mode:
+        tty = sys.stdin.isatty() if is_tty is None else is_tty
+        if not tty:
+            print_status(state)
+            print('\nRun "agy-at-home setup" in an interactive terminal (or pass --agent for non-interactive mode).', file=sys.stderr)
+            return 2
 
     if restart:
         state = {"version": STATE_VERSION, "done": [], "answers": {}, "completed": False, "updated": _now_iso()}
@@ -2107,77 +2844,152 @@ def run_setup(
         state["completed"] = False
         save_state(state, s_path)
 
+    # Apply explicit CLI overrides (--tunnel, --account, --port).
+    answers = state["answers"]
+    if tunnel is not None:
+        if answers.get("tunnel_type") != tunnel:
+            answers["tunnel_type"] = tunnel
+            state["done"] = [n for n in state.get("done", []) if n == "requirements"]
+            state["completed"] = False
+    if port is not None:
+        if answers.get("port") != port:
+            answers["port"] = port
+            state["done"] = [n for n in state.get("done", []) if n == "requirements"]
+            state["completed"] = False
+    if account is not None:
+        if answers.get("account") != account:
+            answers["account"] = account
+            keep_before_sign_in = {"requirements", "access_url", "server"}
+            state["done"] = [n for n in state.get("done", []) if n in keep_before_sign_in]
+            state["completed"] = False
+
     ctx = SetupContext(
         state=state,
         state_path=s_path,
         config_path=c_path,
-        yes=yes,
+        yes=yes or agent_mode,
+        agent=agent_mode,
         poll_interval=poll_interval,
-        health_timeout=health_timeout,
+        health_timeout=min(health_timeout, AGENT_HEALTH_TIMEOUT) if agent_mode else health_timeout,
         input_fn=input_fn,
     )
 
-    done_indices = [i for i, s in enumerate(STEPS, 1) if s.name in state.get("done", [])]
-    if done_indices:
-        summary = _format_done_range(done_indices)
-        print(f'Resuming setup ({summary}). Press Ctrl+C any time; run "agy-at-home setup" again to continue.')
-    else:
-        _print_overview()
+    global _PLAIN_MODE
+    prev_plain = _PLAIN_MODE
+    if agent_mode:
+        _PLAIN_MODE = True
 
-    total = len(STEPS)
-    ran = ctx.ran_steps
-    for idx, step in enumerate(STEPS, 1):
-        try:
-            # Once a step is (re)done, later steps may depend on what changed: redo them too.
-            if step.name in state["done"] and not ran:
-                passed, detail = step.check(ctx)
-                if passed:
-                    ok_line(f"Step {idx} of {total}: {step.title} — {detail}")
-                    continue
-                warn_line(f"Step {idx} of {total}: {step.title} needs attention ({detail}) — re-running.")
-            later = {s.name for s in STEPS[idx - 1:]}
-            state["done"] = [n for n in state["done"] if n not in later]
-            ctx.save()
-            ran.add(step.name)
+    try:
+        done_indices = [i for i, s in enumerate(STEPS, 1) if s.name in state.get("done", [])]
+        if agent_mode:
+            print(f"AGY at Home {VERSION} setup (agent mode)")
+        elif done_indices:
+            summary = _format_done_range(done_indices)
+            print(f'Resuming setup ({summary}). Press Ctrl+C any time; run "agy-at-home setup" again to continue.')
+        else:
+            _print_overview()
 
-            print(f"\n{_bold(f'Step {idx} of {total}: {step.title}')}")
-            step.run(ctx)
-            if step.name not in state["done"]:
-                state["done"].append(step.name)
-            ctx.save()
-        except (KeyboardInterrupt, EOFError):
-            ctx.save()
-            print(f'\nSetup paused at step {idx} ({step.title}). Run "agy-at-home setup" to continue.')
-            return 130
-        except Exception as e:   # a step gave up (e.g. server install failed): keep progress, no traceback
-            ctx.save()
-            fail_line(f"Step {idx} of {total} ({step.title}) stopped: {e}",
-                      'Fix the problem above, then run "agy-at-home setup" to continue from this step.')
-            return 1
+        total = len(STEPS)
+        ran = ctx.ran_steps
+        for idx, step in enumerate(STEPS, 1):
+            try:
+                # Once a step is (re)done, later steps may depend on what changed: redo them too.
+                if step.name in state["done"] and not ran:
+                    passed, detail = step.check(ctx)
+                    if passed:
+                        ok_line(f"Step {idx} of {total}: {step.title} — {detail}")
+                        continue
+                    warn_line(f"Step {idx} of {total}: {step.title} needs attention ({detail}) — re-running.")
+                later = {s.name for s in STEPS[idx - 1:]}
+                state["done"] = [n for n in state["done"] if n not in later]
+                ctx.save()
+                ran.add(step.name)
 
-    state["completed"] = True
-    ctx.save()
-    return 0
+                if agent_mode:
+                    print(f"\nStep {idx}/{total} {step.name}: {step.title}")
+                else:
+                    print(f"\n{_bold(f'Step {idx} of {total}: {step.title}')}")
+                step.run(ctx)
+                if step.name not in state["done"]:
+                    state["done"].append(step.name)
+                ctx.save()
+            except _AgentPause as pause:
+                ctx.save()
+                _print_agent_pause(idx, total, step, pause)
+                return pause.exit_code
+            except (KeyboardInterrupt, EOFError):
+                ctx.save()
+                print(f'\nSetup paused at step {idx} ({step.title}). Run "agy-at-home setup" to continue.')
+                return 130
+            except Exception as e:   # a step gave up (e.g. server install failed): keep progress, no traceback
+                ctx.save()
+                if agent_mode:
+                    _print_agent_error(idx, total, step, e)
+                    return EXIT_AGENT_ERROR
+                fail_line(f"Step {idx} of {total} ({step.title}) stopped: {e}",
+                          'Fix the problem above, then run "agy-at-home setup" to continue from this step.')
+                return 1
+
+        state["completed"] = True
+        ctx.save()
+        if agent_mode:
+            print("\nAGY-AT-HOME SETUP: DONE")
+        return 0
+    finally:
+        _PLAIN_MODE = prev_plain
 
 
 def main(argv: list[str] | None = None) -> int:
+    epilog = (
+        "Exit codes (agent mode / --agent or AGY_AT_HOME_AGENT=1):\n"
+        "  0   All setup steps completed.\n"
+        "  2   Bad flags (or interactive setup run without a TTY).\n"
+        "  10  Needs sudo: user must run the printed command in their own terminal, then rerun.\n"
+        "  11  Needs a human action in a browser (Tailscale login/Funnel, Google sign-in, connector), then rerun.\n"
+        "  12  Error during setup (run `agy-at-home doctor`).\n"
+    )
     p = argparse.ArgumentParser(
         prog="agy-at-home setup",
         description="Guided, resumable setup from a fresh install to a working connector.",
+        epilog=epilog,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     p.add_argument("--restart", action="store_true", help="forget saved answers and start over")
     p.add_argument("--from", dest="from_step", default=None, metavar="STEP",
                    help="redo setup starting from STEP (name or number 1-7)")
     p.add_argument("--status", action="store_true", help="print step status and exit")
+    p.add_argument("--json", dest="status_json", action="store_true",
+                   help="with --status, print machine-readable JSON status")
     p.add_argument("--yes", "-y", action="store_true", help="accept defaults where safe (still waits for human-only actions)")
+    p.add_argument("--agent", action="store_true",
+                   help="non-interactive agent mode (no TTY, no input(), exits 10/11/12/0; also AGY_AT_HOME_AGENT=1)")
+    p.add_argument("--tunnel", choices=("tailscale", "cloudflare"), default=None,
+                   help="tunnel type to use (default: tailscale)")
+    p.add_argument("--account", default=None, metavar="EMAIL",
+                   help="Google account email to use")
+    p.add_argument("--port", type=int, default=None, metavar="N",
+                   help=f"local MCP server port (default: {DEFAULT_PORT})")
     try:
         args = p.parse_args(argv)
     except SystemExit as e:
         return int(e.code) if isinstance(e.code, int) else 2
 
+    if args.status_json and not args.status:
+        print("agy-at-home setup: --json requires --status", file=sys.stderr)
+        return 2
+    if args.port is not None and not (1 <= args.port <= 65535):
+        print("agy-at-home setup: --port must be between 1 and 65535", file=sys.stderr)
+        return 2
+
+    agent_flag = True if args.agent else None
     return run_setup(
         restart=args.restart,
         from_step=args.from_step,
         status_only=args.status,
+        status_json=args.status_json,
         yes=args.yes,
+        agent=agent_flag,
+        tunnel=args.tunnel,
+        account=args.account,
+        port=args.port,
     )

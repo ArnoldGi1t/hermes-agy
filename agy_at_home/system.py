@@ -77,12 +77,31 @@ def refuse_root(command: str) -> int | None:
     return 2
 
 
-def run_sudo(cmd: list[str], *, reason: str, confirm_fn: Callable[[str], bool] | None = None) -> int:
+def can_sudo_noninteractive() -> bool:
+    """True if `sudo -n true` succeeds without asking for a password."""
+    sudo = shutil.which("sudo")
+    if not sudo:
+        return False
+    try:
+        r = subprocess.run([sudo, "-n", "true"], capture_output=True, text=True, timeout=5)
+        return r.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def run_sudo(
+    cmd: list[str],
+    *,
+    reason: str,
+    confirm_fn: Callable[[str], bool] | None = None,
+    noninteractive: bool = False,
+) -> int:
     """Run `sudo <cmd>` with the terminal attached (so sudo can ask for the password).
 
     Prints the reason and the exact command first. If confirm_fn is given it is called with a prompt
-    and the command only runs if it returns True. Returns the exit code; -1 if declined; 127 if sudo
-    isn't installed (then it prints the command to run as root by hand)."""
+    and the command only runs if it returns True. When noninteractive is True, passes `-n` so sudo
+    never prompts. Returns the exit code; -1 if declined; 127 if sudo isn't installed (then it prints
+    the command to run as root by hand)."""
     full_str = shlex.join(["sudo", *cmd])
     if reason:
         print(f"  Needs sudo ({reason}):")
@@ -96,14 +115,21 @@ def run_sudo(cmd: list[str], *, reason: str, confirm_fn: Callable[[str], bool] |
         print("  sudo is not installed. Run this as root by hand:")
         print(f"    {shlex.join(cmd)}")
         return 127
-    r = subprocess.run([sudo, *cmd])
+    argv = [sudo, "-n", *cmd] if noninteractive else [sudo, *cmd]
+    r = subprocess.run(argv)
     return r.returncode
 
 
-def run_streamed(cmd: list[str], *, env: dict[str, str] | None = None) -> tuple[int, str]:
+def run_streamed(
+    cmd: list[str],
+    *,
+    env: dict[str, str] | None = None,
+    redact: Callable[[str], str] | None = None,
+) -> tuple[int, str]:
     """Run cmd, echoing every output line (stdout+stderr) to our stdout as it arrives, and return
     (exit code, all output). Used for `tailscale up` / `tailscale funnel`, which may print a URL the
-    user must open and then wait."""
+    user must open and then wait. `redact`, if given, rewrites each line before it is echoed and
+    stored (used to keep secrets out of agent-mode output)."""
     proc = subprocess.Popen(
         cmd,
         stdout=subprocess.PIPE,
@@ -116,6 +142,8 @@ def run_streamed(cmd: list[str], *, env: dict[str, str] | None = None) -> tuple[
     assert proc.stdout is not None
     try:
         for line in proc.stdout:
+            if redact is not None:
+                line = redact(line)
             chunks.append(line)
             sys.stdout.write(line)
             sys.stdout.flush()

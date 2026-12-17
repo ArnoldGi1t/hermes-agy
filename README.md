@@ -47,6 +47,34 @@ agy-at-home config t3                     # prints the T3 Code provider entry (o
 
 Requirements: Linux with systemd, Python 3.10+ for the agent/CLI (standard library only), `uv` (Python 3.12+) and `bubblewrap` for the server, Node.js 18+ for `agent-browser`, a Chromium-based browser, and a personal Google account (18+, US, Gemini Apps History on, English) with custom connectors in the Gemini web app. Without a paid Google AI plan, only `auto` mode is available (no Task mode); setup configures `AGY_AT_HOME_MODEL=auto` automatically.
 
+## Let an agent set it up
+
+Paste this prompt into any coding agent (opencode free models, Claude Code, Codex, etc.):
+
+```text
+Set up AGY at Home on this Linux machine. Follow these steps in order. Do only what they say.
+
+1. Run this (it can take a few minutes; allow at least 10 minutes for the command):
+   cd ~ && (test -d agy-at-home || git clone https://github.com/Wizhill05/agy-at-home.git) && cd agy-at-home && git pull --ff-only && AGY_AT_HOME_AGENT=1 ./install.sh --yes
+   - Exit 0: go to step 2.
+   - Exit 10: show the user the command it printed, ask them to run it in their own terminal, wait until they say done, then go to step 2.
+   - Any other exit: show the user the output and stop.
+2. Run (allow at least 5 minutes):
+   agy-at-home setup --agent
+3. Exit 10: show the user the command it printed under "Tell the user", ask them to run it in their own terminal, wait until they say done, then go back to step 2.
+4. Exit 11: copy every line from "Tell the user" to the end of the block to the user, word for word. Wait until they say done, then go back to step 2.
+5. Exit 12: run `agy-at-home doctor`, show the user its output, and stop.
+6. Exit 0: run `agy-at-home config`, show the user its output, and stop.
+7. Any other exit code: show the user the output and stop.
+
+Rules:
+- Never run `agy-at-home setup` without `--agent`.
+- Never run any command with sudo yourself. The user runs those.
+- Never edit files under ~/.config/agy-at-home by hand.
+- Never show, ask for, or guess passphrases or tokens.
+- If the same exit code repeats 3 times in a row with the same message, show the user the output and stop.
+```
+
 ## Connect Gemini (the only manual part)
 
 Requirements: a personal Google account (18+, US, **Gemini Apps History** on, language **English**).
@@ -117,10 +145,11 @@ Exit codes:
 
 Other subcommands:
 
-- `agy-at-home setup [--status|--from STEP|--restart|--yes]`: guided, resumable setup from fresh install to working connector.
+- `agy-at-home setup [--agent|--status [--json]|--from STEP|--restart|--yes]`: guided, resumable setup from fresh install to working connector.
 - `agy-at-home acp`: run the ACP agent over stdio (also runs when invoked with no arguments and a non-tty stdin).
 - `agy-at-home doctor [--live]`: check every piece of the setup; `--live` sends a one-word test question end to end.
 - `agy-at-home config [t3|zed|all]`: print client config snippets with your install path filled in.
+- `agy-at-home config set|get|list [...]`: read or update `AGY_AT_HOME_*` settings in `~/.config/agy-at-home/config`.
 - `agy-at-home server status|start|stop|restart|logs|passphrase [NEW]`: control the MCP server service.
 - `agy-at-home bridge [flags]`: run the low-level browser bridge directly.
 - `agy-at-home uninstall [--yes] [--keep-config]`: remove AGY at Home, its systemd user units, and its Tailscale Funnel mapping.
@@ -163,7 +192,7 @@ Settings live in `~/.config/agy-at-home/config` as `KEY=VALUE` lines, or in the 
 | `AGY_AT_HOME_ACCOUNT` | Browser default | Expected Google account email |
 | `AGY_AT_HOME_CONNECTOR` | `AGY at Home` | Connector name in the web app's `@` menu |
 | `AGY_AT_HOME_CDP_PORT` | `9226` | Browser DevTools debugging port |
-| `AGY_AT_HOME_BROWSER` | First of Chrome / Chromium on `PATH` | Browser binary to launch |
+| `AGY_AT_HOME_BROWSER` | First installed of Chrome, Chromium, Brave, Edge, or Vivaldi on `PATH` | Browser binary to launch (name on `PATH` or full path) |
 | `AGY_AT_HOME_BROWSER_PROFILE` | `~/.config/agy-at-home/browser-profile` | Dedicated browser profile directory |
 | `AGY_AT_HOME_BROWSER_ARGS` | | Extra browser flags (space-separated) |
 | `AGY_AT_HOME_DISPLAY` | | X display for the browser (for example `:99` on headless servers) |
@@ -171,6 +200,26 @@ Settings live in `~/.config/agy-at-home/config` as `KEY=VALUE` lines, or in the 
 | `AGY_AT_HOME_STRIP_PROXY` | off | Set to `1` to clear `http(s)_proxy` before launching the browser |
 
 Server settings live separately in `~/.config/agy-at-home/server.env`. See [docs/server.md](docs/server.md).
+
+### Choosing the browser
+
+No browser is bundled. AGY at Home drives any installed Chromium-based browser (Chrome, Chromium, Brave, Edge, Vivaldi, and others like Ardia) over the Chrome DevTools Protocol (CDP) using `agent-browser`. Firefox and Safari are not supported because they do not speak CDP.
+
+Pick a browser without editing files directly:
+
+```bash
+agy-at-home config set AGY_AT_HOME_BROWSER brave-browser   # or a full path like /usr/bin/vivaldi
+agy-at-home config get AGY_AT_HOME_BROWSER
+agy-at-home config list
+```
+
+To attach to a browser you start yourself, launch it with a separate profile and the CDP port (Chrome refuses remote debugging on the default profile):
+
+```bash
+google-chrome --remote-debugging-port=9226 --user-data-dir="$HOME/.config/agy-at-home/browser-profile"
+```
+
+Once a browser is listening on `AGY_AT_HOME_CDP_PORT` (default `9226`), `setup`, `doctor`, and `ask` attach to it automatically. For all browser settings (`AGY_AT_HOME_BROWSER`, `AGY_AT_HOME_BROWSER_ARGS`, `AGY_AT_HOME_BROWSER_PROFILE`, `AGY_AT_HOME_CDP_PORT`, `AGY_AT_HOME_AGENT_BROWSER`) and browsers with their own agent CLI (such as Ardia), see [Choosing the browser in docs/setup.md](docs/setup.md#choosing-the-browser).
 
 ## Limits
 

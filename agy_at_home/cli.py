@@ -21,6 +21,7 @@ USAGE = f"""agy-at-home {VERSION}: run the Gemini web app as an ACP agent or fro
   agy-at-home acp                                speak ACP over stdin/stdout (default on non-tty stdin)
   agy-at-home doctor [--live]                    check every part of the setup
   agy-at-home config [t3|zed|all]                print the snippet that registers agy-at-home with a client
+  agy-at-home config set|get|list [...]          read or update AGY_AT_HOME_* settings in the config file
   agy-at-home server <cmd>                       control the MCP server (status|start|stop|restart|logs|passphrase)
   agy-at-home bridge [bridge flags]              run the bridge directly
   agy-at-home uninstall [--yes] [--keep-config]  remove AGY at Home from this machine
@@ -225,6 +226,46 @@ def print_config(client: str) -> int:
     return 0
 
 
+def _cmd_config(argv: list[str]) -> int:
+    if not argv or argv[0] not in ("set", "get", "list"):
+        return print_config(argv[0] if argv else "all")
+    sub, rest = argv[0], argv[1:]
+    if sub == "set":
+        if len(rest) != 2:
+            print("usage: agy-at-home config set KEY VALUE", file=sys.stderr)
+            return 2
+        key, value = rest
+        if not config.valid_config_key(key):
+            print(f"agy-at-home config: invalid key {key!r} (must match AGY_AT_HOME_*)", file=sys.stderr)
+            return 2
+        if "\n" in value or "\r" in value:
+            print("agy-at-home config: value cannot contain newlines", file=sys.stderr)
+            return 2
+        config.set_config_value(key, value)
+        print(f"{key}={value}")
+        return 0
+    if sub == "get":
+        if len(rest) != 1:
+            print("usage: agy-at-home config get KEY", file=sys.stderr)
+            return 2
+        key = rest[0]
+        if not config.valid_config_key(key):
+            print(f"agy-at-home config: invalid key {key!r} (must match AGY_AT_HOME_*)", file=sys.stderr)
+            return 2
+        entries = config.read_env_file(config.CONFIG)
+        if key not in entries:
+            return 1
+        print(entries[key])
+        return 0
+    if rest:
+        print("usage: agy-at-home config list", file=sys.stderr)
+        return 2
+    entries = config.read_env_file(config.CONFIG)
+    for key in sorted(k for k in entries if config.valid_config_key(k)):
+        print(f"{key}={entries[key]}")
+    return 0
+
+
 def _cmd_server(argv: list[str]) -> int:
     if not argv:
         print("usage: agy-at-home server status|start|stop|restart|logs|passphrase [NEW]", file=sys.stderr)
@@ -305,7 +346,7 @@ def main(argv: list[str] | None = None) -> int:
     if cmd == "doctor":
         return doctor.doctor(live="--live" in rest)
     if cmd == "config":
-        return print_config(rest[0] if rest else "all")
+        return _cmd_config(rest)
     if cmd == "server":
         return _cmd_server(rest)
     if cmd == "bridge":

@@ -81,14 +81,28 @@ Press Enter to accept each default. On a fresh run, **`agy-at-home setup`** prin
 Press **Ctrl+C** at any point — progress is saved after every step in `~/.config/agy-at-home/setup.json` (mode `600`). Re-running `agy-at-home setup` checks completed steps and picks up right where you left off.
 
 ```bash
-agy-at-home setup                # start or resume guided setup
-agy-at-home setup --status       # show which steps are done vs pending
-agy-at-home setup --from server  # redo from a specific step (name or number 1-7)
-agy-at-home setup --restart      # forget saved answers and start over
-agy-at-home setup --yes          # accept safe defaults (still pauses for human-only steps)
+agy-at-home setup                      # start or resume guided setup
+agy-at-home setup --agent              # non-interactive agent mode (also AGY_AT_HOME_AGENT=1)
+agy-at-home setup --status             # show which steps are done vs pending
+agy-at-home setup --status --json      # machine-readable JSON status
+agy-at-home setup --from server        # redo from a specific step (name or number 1-7)
+agy-at-home setup --restart            # forget saved answers and start over
+agy-at-home setup --yes                # accept safe defaults (still pauses for human-only steps)
 ```
 
-Both `./install.sh` and `server/install.sh` are idempotent and safe to interrupt and re-run.
+Optional overrides (useful in `--agent` mode): `--tunnel tailscale|cloudflare`, `--account EMAIL`, `--port N`.
+
+Exit codes for `agy-at-home setup --agent` (also `AGY_AT_HOME_AGENT=1`):
+
+| Code | Meaning |
+|---|---|
+| `0` | All setup steps completed |
+| `2` | Bad flags (or interactive setup run without a TTY) |
+| `10` | Needs `sudo`: user must run the printed command in their own terminal, then rerun |
+| `11` | Needs a human action in a browser (Tailscale login, enabling Funnel, Google sign-in, adding the connector), then rerun |
+| `12` | Setup error (run `agy-at-home doctor`) |
+
+Both `./install.sh` and `server/install.sh` are idempotent and safe to interrupt and re-run. Pass `./install.sh --yes` (or `AGY_AT_HOME_YES=1`) to skip the `Run setup now? [Y/n]` prompt.
 
 ## Register with your ACP client
 
@@ -100,6 +114,67 @@ agy-at-home config zed   # add under "agent_servers" in ~/.config/zed/settings.j
 ```
 
 For any other ACP client, run `/usr/local/bin/agy-at-home acp` over stdio. ACP clients often launch agents with a shorter `PATH` and fewer environment variables than your terminal; if `agy-at-home doctor` passes in your terminal but the client fails, set `AGY_AT_HOME_PATH` and `AGY_AT_HOME_DISPLAY` in `~/.config/agy-at-home/config`.
+
+## Choosing the browser
+
+AGY at Home does **not** bundle a browser. It drives any installed Chromium-based browser over the Chrome DevTools Protocol (CDP) using the `agent-browser` CLI.
+
+- **Supported:** Chromium-based browsers — Google Chrome, Chromium, Brave, Microsoft Edge, Vivaldi, and other Chromium-based browsers such as Ardia.
+- **Not supported:** Firefox and Safari (they do not support CDP).
+
+By default, when nothing is already listening on the CDP port, AGY at Home searches `PATH` in this order:
+
+`google-chrome`, `google-chrome-stable`, `chromium`, `chromium-browser`, `brave-browser`, `brave`, `microsoft-edge`, `microsoft-edge-stable`, `vivaldi`, `vivaldi-stable`.
+
+### Picking a specific browser
+
+Use `agy-at-home config` to set a browser by command name on `PATH` or by absolute path (without editing env files by hand):
+
+```bash
+agy-at-home config set AGY_AT_HOME_BROWSER brave-browser
+# or an absolute path:
+agy-at-home config set AGY_AT_HOME_BROWSER /usr/bin/vivaldi
+agy-at-home config get AGY_AT_HOME_BROWSER
+agy-at-home config list
+```
+
+If `AGY_AT_HOME_BROWSER` is set to a binary that cannot be found, AGY at Home reports that the configured browser was not found instead of silently falling back to another browser.
+
+### Browser settings
+
+| Setting | Default | What it controls |
+|---|---|---|
+| `AGY_AT_HOME_BROWSER` | First installed browser in the search order above | Chromium-based browser executable (name on `PATH` or full path) |
+| `AGY_AT_HOME_BROWSER_ARGS` | *(empty)* | Extra space-separated flags passed when launching the browser |
+| `AGY_AT_HOME_BROWSER_PROFILE` | `~/.config/agy-at-home/browser-profile` | Dedicated browser user-data directory (Snap Chromium requires a non-hidden path such as `~/agy-at-home-browser`) |
+| `AGY_AT_HOME_CDP_PORT` | `9226` | Chrome DevTools Protocol port on `127.0.0.1` |
+| `AGY_AT_HOME_AGENT_BROWSER` | `agent-browser` | CLI driver command used by `bridge.py` (split on spaces) |
+
+### Attaching to a browser you already run
+
+If a browser is already listening on `AGY_AT_HOME_CDP_PORT` (default `9226`), AGY at Home attaches to it instead of launching a new browser process. Start your browser with a separate profile directory — Chrome refuses remote debugging on its default profile:
+
+```bash
+google-chrome --remote-debugging-port=9226 --user-data-dir="$HOME/.config/agy-at-home/browser-profile"
+```
+
+(Substitute your browser binary and profile folder as needed.) Once it is running, `agy-at-home setup`, `agy-at-home ask`, and `agy-at-home doctor` use it automatically; `agy-at-home doctor` reports `attached to a browser already listening on port 9226`.
+
+### Browsers with their own agent CLI (e.g. Ardia)
+
+Some Chromium-based browsers ship their own agent CLI — for example, Ardia ships `ardia browse`, an `agent-browser`-style command set over its own CDP client.
+
+The **supported** way to use such a browser with AGY at Home is either:
+
+1. Point `AGY_AT_HOME_BROWSER` at the browser binary (`agy-at-home config set AGY_AT_HOME_BROWSER <binary>`), or
+2. Start the browser with `--remote-debugging-port=9226 --user-data-dir=<separate profile>` so AGY at Home attaches over the CDP port.
+
+`AGY_AT_HOME_AGENT_BROWSER` can swap out the `agent-browser` driver only if the replacement CLI accepts all of `agent-browser`'s global flags and subcommands used by `agy_at_home/bridge.py`:
+
+- **Global flags:** `--session NAME --cdp PORT --pin-tab`
+- **Subcommands:** `tab new <url>`, `tab close`, `get url`, `snapshot -i` (returning `ref=eN` accessibility refs), `eval <js>` (returning JSON), `wait <ms>`, `wait --fn <js> --timeout <ms>`, `click <ref>`, `find text <str> click`, `type <ref> <text>`, `press <key>`, and `keyboard inserttext <text>`
+
+Swapping `AGY_AT_HOME_AGENT_BROWSER` (for example to `ardia browse`) is untested for Ardia and is not guaranteed to work.
 
 ## Troubleshooting
 
@@ -169,21 +244,32 @@ rm -rf ~/.config/agy-at-home ~/.cache/agy-at-home ~/.local/state/agy-at-home
 
 Then remove the `agy-at-home` entry from your ACP client's settings and remove the **AGY at Home** connector in the Gemini web app's settings.
 
-## Let your coding agent do it
+## Let an agent set it up
 
-Paste this into Claude Code, Codex or another coding agent that can run shell commands on the machine:
+Paste this prompt into any coding agent (opencode free models, Claude Code, Codex, etc.):
 
 ```text
-Set up AGY at Home on this machine so I can use the Gemini web app as a coding agent from the
-terminal and my ACP client. Follow https://github.com/Wizhill05/agy-at-home/blob/main/docs/setup.md.
+Set up AGY at Home on this Linux machine. Follow these steps in order. Do only what they say.
 
-- Run `./install.sh` first, then check progress with `agy-at-home setup --status` and
-  `agy-at-home doctor` as you go.
-- Stop and ask me whenever a step needs a human: choosing the public URL / domain, signing in to
-  Google in the browser, adding the connector in the Gemini web app, and anything that needs sudo.
-- Back up every ACP client settings file before editing it.
-- Finish with `agy-at-home doctor --live`, then report what you installed, every file you changed,
-  and the doctor and live-test results.
+1. Run this (it can take a few minutes; allow at least 10 minutes for the command):
+   cd ~ && (test -d agy-at-home || git clone https://github.com/Wizhill05/agy-at-home.git) && cd agy-at-home && git pull --ff-only && AGY_AT_HOME_AGENT=1 ./install.sh --yes
+   - Exit 0: go to step 2.
+   - Exit 10: show the user the command it printed, ask them to run it in their own terminal, wait until they say done, then go to step 2.
+   - Any other exit: show the user the output and stop.
+2. Run (allow at least 5 minutes):
+   agy-at-home setup --agent
+3. Exit 10: show the user the command it printed under "Tell the user", ask them to run it in their own terminal, wait until they say done, then go back to step 2.
+4. Exit 11: copy every line from "Tell the user" to the end of the block to the user, word for word. Wait until they say done, then go back to step 2.
+5. Exit 12: run `agy-at-home doctor`, show the user its output, and stop.
+6. Exit 0: run `agy-at-home config`, show the user its output, and stop.
+7. Any other exit code: show the user the output and stop.
+
+Rules:
+- Never run `agy-at-home setup` without `--agent`.
+- Never run any command with sudo yourself. The user runs those.
+- Never edit files under ~/.config/agy-at-home by hand.
+- Never show, ask for, or guess passphrases or tokens.
+- If the same exit code repeats 3 times in a row with the same message, show the user the output and stop.
 ```
 
 ---
@@ -241,7 +327,8 @@ The bridge drives the Gemini web app over CDP using a dedicated profile (`~/.con
 | Google Chrome | Yes, tested | None; found automatically |
 | Chromium from your distro's package | Yes | None; found automatically |
 | Chromium as a Snap (Ubuntu default) | Yes, with one change | Set `AGY_AT_HOME_BROWSER_PROFILE=~/agy-at-home-browser` in `~/.config/agy-at-home/config`, or install Chrome's `.deb` |
-| Brave, Edge, Vivaldi, Opera | Should work (Chromium-based), untested | `AGY_AT_HOME_BROWSER=/usr/bin/brave-browser` (or that browser's path) |
+| Brave, Edge, Vivaldi | Should work (Chromium-based) | Found automatically, or set `AGY_AT_HOME_BROWSER` |
+| Other Chromium-based (Opera, Ardia, etc.) | Should work (Chromium-based), untested | `agy-at-home config set AGY_AT_HOME_BROWSER <name-or-path>` |
 | Firefox, Safari | No | Do not support CDP |
 
 #### Headless server (virtual display + VNC)
