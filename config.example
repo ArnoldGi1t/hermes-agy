@@ -55,6 +55,10 @@
 
 # ---- Behaviour ------------------------------------------------------------------------------
 
+# Default model for `ask` and `acp` when -m is not given: deep, code, fast, or auto (default: deep).
+# Accounts without a paid Google AI plan only have auto.
+#AGY_AT_HOME_MODEL=deep
+
 # Seconds to wait for an answer (default: 3600).
 #AGY_AT_HOME_TIMEOUT=3600
 

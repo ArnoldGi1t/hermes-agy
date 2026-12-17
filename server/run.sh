@@ -17,7 +17,10 @@ case "${1:-status}" in
   passphrase)
     if [ -n "${2:-}" ]; then
       mkdir -p "$STATE_DIR" && chmod 700 "$STATE_DIR"
-      printf '%s' "$2" > "$STATE_DIR/passphrase"; chmod 600 "$STATE_DIR/passphrase"
+      tmp="$STATE_DIR/.passphrase.new.$$"
+      ( umask 077; printf '%s' "$2" > "$tmp" )
+      chmod 600 "$tmp"
+      mv -f "$tmp" "$STATE_DIR/passphrase"
       systemctl --user restart agy-at-home-server.service
     else
       cat "$STATE_DIR/passphrase"; echo; exit
