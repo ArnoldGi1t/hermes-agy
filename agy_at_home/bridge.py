@@ -661,12 +661,15 @@ def check_account(br: Browser, account: str) -> str:
 def detect_signed_in_account(session: str = "agyh-setup") -> str | None:
     """Read the signed-in Google account email from the current Gemini tab (no new tab, no clicks)."""
     br = Browser(session=session)
-    js = ('[...document.querySelectorAll("a[aria-label^=\\"Google Account\\"]")]'
+    js = ('location.hostname === "accounts.google.com" ? "__SIGNIN__" : '
+          '[...document.querySelectorAll("a[aria-label^=\\"Google Account\\"]")]'
           '.map(a=>a.getAttribute("aria-label")).join(" ")')
     for attempt in range(5):
         try:
             shown = br.eval(js) or ""
         except Exception:
+            return None
+        if shown == "__SIGNIN__":
             return None
         if shown:
             m = re.search(r"[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}", str(shown))

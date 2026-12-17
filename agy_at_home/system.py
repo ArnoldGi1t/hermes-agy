@@ -64,14 +64,14 @@ def refuse_root(command: str) -> int | None:
         print(
             f"error: don't run `{command}` with sudo.\n"
             f"Run it as {sudo_user}:  {command}\n"
-            f"(Setup asks for your password itself when a step needs root.)",
+            f"(It asks for your password itself when a step needs root.)",
             file=sys.stderr,
         )
     else:
         print(
             f"error: don't run `{command}` with sudo or as root.\n"
             f"Run it as your normal user:  {command}\n"
-            f"(Setup asks for your password itself when a step needs root.)",
+            f"(It asks for your password itself when a step needs root.)",
             file=sys.stderr,
         )
     return 2
@@ -144,26 +144,49 @@ def port_bindable(port: int) -> bool:
         s.close()
 
 
-def listener_info(port: int) -> tuple[str, int | None]:
-    """(process name, pid) listening on TCP <port> from `ss -ltnpH sport = :<port>`; ("", None) if
-    unknown (no ss, or the process belongs to another user)."""
+def _ss_listener_info(port: int) -> tuple[bool, str, int | None]:
+    """Run `ss -ltnpH sport = :<port>`. Returns (ss_ran_ok, process_name, pid)."""
     ss = shutil.which("ss")
     if not ss:
-        return "", None
+        return False, "", None
     try:
         r = subprocess.run(
             [ss, "-ltnpH", "sport", "=", f":{port}"],
             capture_output=True, text=True, timeout=5,
         )
     except (OSError, subprocess.SubprocessError):
-        return "", None
+        return False, "", None
     if r.returncode != 0:
-        return "", None
+        return False, "", None
     for line in r.stdout.splitlines():
         m = re.search(r'users:\(\("([^"]+)",pid=(\d+)', line)
         if m:
-            return m.group(1), int(m.group(2))
-    return "", None
+            return True, m.group(1), int(m.group(2))
+    return True, "", None
+
+
+def listener_info(port: int) -> tuple[str, int | None]:
+    """(process name, pid) listening on TCP <port> from `ss -ltnpH sport = :<port>`; ("", None) if
+    unknown (no ss, or the process belongs to another user)."""
+    _, proc, pid = _ss_listener_info(port)
+    return proc, pid
+
+
+def _pid_systemd_unit(pid: int) -> str:
+    """Return the systemd .service unit name for <pid> from /proc/<pid>/cgroup, or '' if none."""
+    try:
+        proc_cg = Path(f"/proc/{pid}/cgroup").read_text()
+    except OSError:
+        return ""
+    for line in proc_cg.splitlines():
+        parts = line.split(":", 2)
+        if len(parts) != 3:
+            continue
+        cg_path = parts[2].strip()
+        for seg in reversed(cg_path.split("/")):
+            if seg.endswith(".service") and not re.fullmatch(r"user@\d+\.service", seg):
+                return seg
+    return ""
 
 
 def _unit_show(unit: str) -> dict[str, str]:
@@ -223,13 +246,16 @@ def is_our_server_pid(pid: int | None, unit: str = SERVER_UNIT) -> bool:
 
 
 def port_is_ours(port: int, unit: str = SERVER_UNIT) -> bool:
-    """True if something listens on <port> and it is our server unit. If `ss` can't name the pid,
-    fall back to: unit active AND its server.env PORT equals <port>."""
+    """True if something listens on <port> and it is our server unit. If `ss` is unavailable or
+    fails, fall back to: unit active AND its server.env PORT equals <port>. When `ss` ran cleanly
+    without showing a PID, the listener belongs to another user (not our user unit)."""
     if port_bindable(port):
         return False
-    _, pid = listener_info(port)
+    ss_ok, _, pid = _ss_listener_info(port)
     if pid is not None:
         return is_our_server_pid(pid, unit=unit)
+    if ss_ok:
+        return False
     props = _unit_show(unit)
     if props.get("ActiveState") != "active":
         return False
@@ -249,10 +275,12 @@ def pick_port(preferred: int = DEFAULT_PORT, *, max_port: int = MAX_PORT, unit: 
     if port_is_ours(preferred, unit=unit):
         return PortChoice(port=preferred, changed=False, occupied_by="", reused_own=True)
     proc, pid = listener_info(preferred)
-    if proc and pid is not None:
-        occupied_by = f"{proc} (pid {pid})"
-    elif proc:
-        occupied_by = proc
+    unit_name = _pid_systemd_unit(pid) if pid is not None else ""
+    label = unit_name or proc
+    if label and pid is not None:
+        occupied_by = f"{label} (pid {pid})"
+    elif label:
+        occupied_by = label
     else:
         occupied_by = "another program"
     start = max(preferred + 1, DEFAULT_PORT + 1)
@@ -262,13 +290,19 @@ def pick_port(preferred: int = DEFAULT_PORT, *, max_port: int = MAX_PORT, unit: 
     raise RuntimeError(f"no free port between {start} and {max_port}")
 
 
-def tailscale_serve_status() -> str:
+def tailscale_serve_status(*, use_sudo: bool = False) -> str:
     """Raw `tailscale serve status --json` output, or "" if tailscale is missing/fails."""
     ts = shutil.which("tailscale")
     if not ts:
         return ""
+    cmd = [ts, "serve", "status", "--json"]
+    if use_sudo:
+        sudo = shutil.which("sudo")
+        if not sudo:
+            return ""
+        cmd = [sudo, *cmd]
     try:
-        r = subprocess.run([ts, "serve", "status", "--json"], capture_output=True, text=True, timeout=10)
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
     except (OSError, subprocess.SubprocessError):
         return ""
     if r.returncode != 0:

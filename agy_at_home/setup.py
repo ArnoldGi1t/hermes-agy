@@ -11,6 +11,7 @@ import platform
 import re
 import shlex
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -499,6 +500,8 @@ def _build_install_actions(ctx: SetupContext, missing: set[str], pm: str) -> tup
                     ])
                     if dl.returncode != 0:
                         return dl.returncode
+                    os.chmod(td, 0o755)
+                    os.chmod(deb, 0o644)
                     return system.run_sudo(["apt-get", "install", "-y", str(deb)], reason="install Google Chrome")
 
             actions.append(_InstallAction(
@@ -569,7 +572,12 @@ def _build_install_actions(ctx: SetupContext, missing: set[str], pm: str) -> tup
 
     if "uv" in missing:
         def _run_uv() -> int:
-            r = subprocess.run("curl -LsSf https://astral.sh/uv/install.sh | sh", shell=True)
+            with tempfile.TemporaryDirectory(prefix="agy-uv-") as td:
+                script = Path(td) / "install.sh"
+                dl = subprocess.run(["curl", "-LsSf", "https://astral.sh/uv/install.sh", "-o", str(script)])
+                if dl.returncode != 0:
+                    return dl.returncode
+                r = subprocess.run(["sh", str(script)])
             local_bin = str(Path.home() / ".local" / "bin")
             if local_bin not in os.environ.get("PATH", "").split(os.pathsep):
                 os.environ["PATH"] = local_bin + os.pathsep + os.environ.get("PATH", "")
@@ -585,6 +593,8 @@ def _build_install_actions(ctx: SetupContext, missing: set[str], pm: str) -> tup
 
 
 def run_requirements(ctx: SetupContext) -> None:
+    prev_missing: set[str] | None = None
+    prev_had_error = False
     while True:
         items = _collect_requirements()
         blockers: list[tuple[str, str, str]] = []
@@ -608,6 +618,12 @@ def run_requirements(ctx: SetupContext) -> None:
         if not missing:
             return
 
+        if prev_missing is not None and (prev_had_error or not (missing < prev_missing)):
+            if not ctx.confirm("Check again?", default=True, safe_for_yes=False):
+                raise RuntimeError(f"missing requirements: {', '.join(sorted(missing))}")
+            prev_missing = None
+            prev_had_error = False
+
         pm = _detect_pkg_manager()
         actions, manual = _build_install_actions(ctx, missing, pm)
 
@@ -629,23 +645,21 @@ def run_requirements(ctx: SetupContext) -> None:
                         fail_line(f"Command failed (exit {rc}): {act.display}")
                         had_error = True
                 print("\nRe-checking requirements...")
-                if not had_error:
-                    continue
-                # If an install failed, re-check once; if still missing, ask before looping.
-                still_missing = [name for name, ok, *_ in _collect_requirements() if not ok]
-                if not still_missing:
-                    continue
-                if not ctx.confirm("Check again?", default=True, safe_for_yes=False):
-                    raise RuntimeError(f"missing requirements: {', '.join(still_missing)}")
+                prev_missing = set(missing)
+                prev_had_error = had_error
                 continue
             else:
                 print("\nRun the commands above yourself to install what's missing.")
                 if not ctx.confirm("Check again?", default=True, safe_for_yes=False):
                     raise RuntimeError(f"missing requirements: {', '.join(sorted(missing))}")
+                prev_missing = None
+                prev_had_error = False
                 continue
         else:
             if not ctx.confirm("Check again?", default=True, safe_for_yes=False):
                 raise RuntimeError(f"missing requirements: {', '.join(sorted(missing))}")
+            prev_missing = None
+            prev_had_error = False
 
 
 # ---------------------------------------------------------------------------
@@ -772,13 +786,14 @@ def _tailscaled_active() -> bool:
 
 def _owned_local_ports(ctx: SetupContext, dns: str) -> set[int]:
     owned: set[int] = set()
-    for key in ("prev_port", "port"):
-        val = ctx.answers.get(key)
-        if val:
-            try:
-                owned.add(int(val))
-            except (TypeError, ValueError):
-                pass
+    if ctx.answers.get("tunnel_type") == "tailscale" or ctx.answers.get("funnel_https_port"):
+        for key in ("prev_port", "port"):
+            val = ctx.answers.get(key)
+            if val:
+                try:
+                    owned.add(int(val))
+                except (TypeError, ValueError):
+                    pass
     info = config.server_install()
     s_env = info.get("env") or {}
     pub = (s_env.get("PUBLIC_URL") or "").strip()
@@ -793,6 +808,29 @@ def _owned_local_ports(ctx: SetupContext, dns: str) -> set[int]:
             except ValueError:
                 pass
     return owned
+
+
+def _wait_tailscaled(ts: str, timeout_s: float = 5.0) -> None:
+    """Wait briefly for tailscaled to answer after `systemctl enable --now tailscaled`."""
+    deadline = time.monotonic() + timeout_s
+    while True:
+        backend, _ = _tailscale_raw_status(ts)
+        if backend:
+            return
+        if time.monotonic() >= deadline:
+            return
+        time.sleep(0.25)
+
+
+def _ensure_sudo_for_streamed(reason: str) -> str:
+    """Authenticate sudo with the terminal attached before invoking `run_streamed(['sudo', ...])`."""
+    sudo = shutil.which("sudo")
+    if not sudo:
+        raise RuntimeError(f"sudo is not installed (needed to {reason})")
+    rc = system.run_sudo(["-v"], reason=reason)
+    if rc != 0:
+        raise RuntimeError(f"sudo authentication failed (exit {rc})")
+    return sudo
 
 
 def _describe_funnel_port(fp: system.FunnelPort) -> str:
@@ -811,7 +849,8 @@ def _setup_tailscale(ctx: SetupContext, port: int) -> str | None:
     me = system.current_user()
     ts = shutil.which("tailscale")
     ts_active = _tailscaled_active()
-    operator = _tailscale_operator(ts) if ts else ""
+    # Only query operator up front if tailscaled is already running; otherwise wait until it starts.
+    operator = _tailscale_operator(ts) if (ts and ts_active) else ""
 
     use_sudo_for_ts = False
     other_operator = bool(operator and operator != me)
@@ -839,8 +878,15 @@ def _setup_tailscale(ctx: SetupContext, port: int) -> str | None:
             if _detect_pkg_manager() == "pacman":
                 rc = system.run_sudo(["pacman", "-S", "--needed", "--noconfirm", "tailscale"], reason="install Tailscale")
             else:
-                print("  Running: curl -fsSL https://tailscale.com/install.sh | sh")
-                rc = subprocess.run("curl -fsSL https://tailscale.com/install.sh | sh", shell=True).returncode
+                if not shutil.which("curl"):
+                    raise RuntimeError("curl is not installed (required to download Tailscale). Install curl and rerun setup.")
+                with tempfile.TemporaryDirectory(prefix="agy-tailscale-") as td:
+                    script = Path(td) / "install.sh"
+                    print("  Downloading https://tailscale.com/install.sh ...")
+                    dl = subprocess.run(["curl", "-fsSL", "https://tailscale.com/install.sh", "-o", str(script)])
+                    if dl.returncode != 0:
+                        raise RuntimeError(f"Tailscale download failed (curl exit {dl.returncode})")
+                    rc = subprocess.run(["sh", str(script)]).returncode
             if rc != 0:
                 raise RuntimeError(f"Tailscale install failed (exit {rc})")
             ts = shutil.which("tailscale")
@@ -850,6 +896,17 @@ def _setup_tailscale(ctx: SetupContext, port: int) -> str | None:
             rc = system.run_sudo(["systemctl", "enable", "--now", "tailscaled"], reason="start tailscaled")
             if rc != 0:
                 raise RuntimeError(f"failed to start tailscaled (exit {rc})")
+            _wait_tailscaled(ts)
+            # Now that tailscaled is running, check if another operator was already configured.
+            operator = _tailscale_operator(ts)
+            if operator == me:
+                want_operator = False
+            elif operator and operator != me:
+                if ctx.confirm(f"Tailscale operator is currently '{operator}'. Replace it with '{me}'?", default=False):
+                    want_operator = True
+                else:
+                    want_operator = False
+                    use_sudo_for_ts = True
         if want_operator:
             rc = system.run_sudo([ts, "set", f"--operator={me}"], reason=f"let {me} manage Tailscale without sudo")
             if rc != 0:
@@ -860,7 +917,11 @@ def _setup_tailscale(ctx: SetupContext, port: int) -> str | None:
     backend, dns = _tailscale_raw_status(ts)
     if backend != "Running":
         print("If a login link appears, open it in a browser and sign in; setup continues by itself.")
-        up_cmd = (["sudo", ts, "up"] if use_sudo_for_ts else [ts, "up"])
+        if use_sudo_for_ts:
+            sudo = _ensure_sudo_for_streamed("run tailscale up")
+            up_cmd = [sudo, ts, "up"]
+        else:
+            up_cmd = [ts, "up"]
         rc, out = system.run_streamed(up_cmd)
         if rc != 0 and "access denied" in out.lower() and not use_sudo_for_ts:
             op_rc = system.run_sudo([ts, "set", f"--operator={me}"], reason=f"let {me} manage Tailscale without sudo")
@@ -886,7 +947,21 @@ def _setup_tailscale(ctx: SetupContext, port: int) -> str | None:
 
     ok_line(f"Tailscale machine: {dns}")
 
-    raw_serve = system.tailscale_serve_status()
+    raw_serve = (
+        system.tailscale_serve_status(use_sudo=True)
+        if use_sudo_for_ts
+        else system.tailscale_serve_status()
+    )
+    if not raw_serve.strip() and not use_sudo_for_ts and shutil.which("sudo"):
+        raw_serve = system.tailscale_serve_status(use_sudo=True)
+    if not raw_serve.strip():
+        raise RuntimeError(
+            "Could not read `tailscale serve status --json`; refusing to assume Funnel ports are free."
+        )
+    try:
+        json.loads(raw_serve)
+    except ValueError as e:
+        raise RuntimeError(f"Invalid JSON from `tailscale serve status --json`: {e}") from e
     parsed = system.parse_funnel_config(raw_serve, dns)
     owned = _owned_local_ports(ctx, dns)
     prev_hp = ctx.answers.get("funnel_https_port")
@@ -913,8 +988,11 @@ def _setup_tailscale(ctx: SetupContext, port: int) -> str | None:
     else:
         print("If Tailscale prints a link to enable Funnel for your tailnet, open it and approve; setup continues by itself.")
         print(_dim("  (An admin may need to approve; if you can't, Ctrl+C and run `agy-at-home setup --from access_url`, type c, and pick another option.)"))
-        f_cmd = (["sudo", ts, "funnel", "--bg", f"--https={hp}", str(port)] if use_sudo_for_ts
-                 else [ts, "funnel", "--bg", f"--https={hp}", str(port)])
+        if use_sudo_for_ts:
+            sudo = _ensure_sudo_for_streamed("enable Tailscale Funnel")
+            f_cmd = [sudo, ts, "funnel", "--bg", f"--https={hp}", str(port)]
+        else:
+            f_cmd = [ts, "funnel", "--bg", f"--https={hp}", str(port)]
         rc, out = system.run_streamed(f_cmd)
         if rc != 0 and "access denied" in out.lower() and not use_sudo_for_ts:
             op_rc = system.run_sudo([ts, "set", f"--operator={me}"], reason=f"let {me} manage Tailscale without sudo")
@@ -930,12 +1008,20 @@ def _setup_tailscale(ctx: SetupContext, port: int) -> str | None:
         if old_fp.allow_funnel and not old_fp.tcp_non_https and set(old_fp.handlers.keys()) == {"/"}:
             old_target = system.proxy_target_port(old_fp.handlers["/"])
             if old_target is not None and (old_target in owned or old_target == port):
-                off_cmd = (["sudo", ts, "funnel", f"--https={prev_hp}", "off"] if use_sudo_for_ts
-                           else [ts, "funnel", f"--https={prev_hp}", "off"])
-                try:
-                    subprocess.run(off_cmd, capture_output=True, text=True, timeout=15)
-                except (OSError, subprocess.SubprocessError):
-                    pass
+                if use_sudo_for_ts:
+                    rc_off = system.run_sudo(
+                        [ts, "funnel", f"--https={prev_hp}", "off"],
+                        reason=f"turn off previous Tailscale Funnel on :{prev_hp}",
+                    )
+                    if rc_off != 0:
+                        warn_line(f"Could not turn off previous Tailscale Funnel on :{prev_hp} (exit {rc_off}).")
+                else:
+                    try:
+                        r_off = subprocess.run([ts, "funnel", f"--https={prev_hp}", "off"], capture_output=True, text=True, timeout=15)
+                        if r_off.returncode != 0:
+                            warn_line(f"Could not turn off previous Tailscale Funnel on :{prev_hp} (exit {r_off.returncode}).")
+                    except (OSError, subprocess.SubprocessError) as e:
+                        warn_line(f"Could not turn off previous Tailscale Funnel on :{prev_hp}: {e}")
 
     if hp != 443:
         warn_line(f"Using HTTPS port {hp} ({url}); non-443 addresses are less tested with Gemini.")
@@ -1113,7 +1199,9 @@ def _reapply_tunnel_for_port(ctx: SetupContext, new_port: int) -> None:
     tunnel_type = ctx.answers.get("tunnel_type", "")
     if tunnel_type == "tailscale":
         url = _setup_tailscale(ctx, new_port)
-        if url:
+        if url is None:
+            _choose_tunnel(ctx, new_port)
+        else:
             ctx.answers["public_url"] = url
     elif tunnel_type == "cloudflare":
         cfg_path_str = ctx.answers.get("tunnel_config", "")
@@ -1140,11 +1228,18 @@ def check_access_url(ctx: SetupContext) -> tuple[bool, str]:
 
 
 def run_access_url(ctx: SetupContext) -> None:
+    prev_saved = ctx.answers.get("port")
     preferred = _current_port(ctx)
     choice = system.pick_port(preferred)
     if choice.changed:
         warn_line(f"Port {preferred} is in use by {choice.occupied_by}; using {choice.port} instead.")
-        ctx.answers["prev_port"] = preferred
+        if prev_saved:
+            try:
+                prev_int = int(prev_saved)
+                if prev_int != choice.port:
+                    ctx.answers["prev_port"] = prev_int
+            except (TypeError, ValueError):
+                pass
     ctx.answers["port"] = choice.port
     port = choice.port
 
@@ -1208,13 +1303,13 @@ def _find_server_dir(ctx: SetupContext) -> Path | None:
     return None
 
 
-def _get_server_journal(lines: int = 30) -> str:
+def _get_server_journal(lines: int = 30, since: str | None = None) -> str:
+    cmd = ["journalctl", "--user", "-u", "agy-at-home-server", "-u", "agy-at-home-tunnel",
+           "-n", str(lines), "--no-pager"]
+    if since:
+        cmd += ["--since", since]
     try:
-        r = subprocess.run(
-            ["journalctl", "--user", "-u", "agy-at-home-server", "-u", "agy-at-home-tunnel",
-             "-n", str(lines), "--no-pager"],
-            capture_output=True, text=True, timeout=10,
-        )
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
         return (r.stdout or r.stderr).strip()
     except (OSError, subprocess.SubprocessError):
         return ""
@@ -1301,12 +1396,19 @@ def run_server(ctx: SetupContext) -> None:
     ctx.answers["server_dir"] = str(server_dir)
     config.set_config_value("AGY_AT_HOME_SERVER_DIR", str(server_dir), path=ctx.config_path)
 
+    prev_saved = ctx.answers.get("port")
     preferred = _current_port(ctx)
     choice = system.pick_port(preferred)
+    ctx.answers["port"] = choice.port
     if choice.changed:
         warn_line(f"Port {preferred} is in use by {choice.occupied_by}; using {choice.port} instead.")
-        ctx.answers["prev_port"] = preferred
-        ctx.answers["port"] = choice.port
+        if prev_saved:
+            try:
+                prev_int = int(prev_saved)
+                if prev_int != choice.port:
+                    ctx.answers["prev_port"] = prev_int
+            except (TypeError, ValueError):
+                pass
         _reapply_tunnel_for_port(ctx, choice.port)
     port = choice.port
 
@@ -1319,19 +1421,25 @@ def run_server(ctx: SetupContext) -> None:
         local_bin = str(Path.home() / ".local" / "bin")   # where uv's installer puts it, maybe not on PATH yet
         if local_bin not in env.get("PATH", "").split(":"):
             env["PATH"] = local_bin + ":" + env.get("PATH", "")
-        r = subprocess.run(cmd, env=env)
-        if r.returncode != 0:
-            journal = _get_server_journal(30)
-            if "address already in use" in journal.lower() and auto_retries < 3:
+        attempt_since = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        rc, out = system.run_streamed(cmd, env=env)
+        if rc != 0:
+            journal = _get_server_journal(30, since=attempt_since)
+            port_conflict = (
+                "is used by another program" in out.lower()
+                or "address already in use" in journal.lower()
+            )
+            if port_conflict and auto_retries < 3:
                 auto_retries += 1
                 next_choice = system.pick_port(port + 1)
                 warn_line(f"Port {port} is in use; switching to {next_choice.port} and retrying ({auto_retries}/3)...")
-                ctx.answers["prev_port"] = port
+                if ctx.answers.get("tunnel_type") == "tailscale" or ctx.answers.get("funnel_https_port"):
+                    ctx.answers["prev_port"] = port
                 port = next_choice.port
                 ctx.answers["port"] = port
                 _reapply_tunnel_for_port(ctx, port)
                 continue
-            fail_line(f"server/install.sh exited {r.returncode}")
+            fail_line(f"server/install.sh exited {rc}")
             _show_server_journal(20)
             if not ctx.confirm("Retry server install?", default=True, safe_for_yes=False):
                 raise RuntimeError("server install failed")
@@ -1339,12 +1447,13 @@ def run_server(ctx: SetupContext) -> None:
 
         time.sleep(min(2.0, ctx.poll_interval * 2))
         if not _unit_active():
-            journal = _get_server_journal(30)
+            journal = _get_server_journal(30, since=attempt_since)
             if "address already in use" in journal.lower() and auto_retries < 3:
                 auto_retries += 1
                 next_choice = system.pick_port(port + 1)
                 warn_line(f"Port {port} is in use; switching to {next_choice.port} and retrying ({auto_retries}/3)...")
-                ctx.answers["prev_port"] = port
+                if ctx.answers.get("tunnel_type") == "tailscale" or ctx.answers.get("funnel_https_port"):
+                    ctx.answers["prev_port"] = port
                 port = next_choice.port
                 ctx.answers["port"] = port
                 _reapply_tunnel_for_port(ctx, port)
@@ -1412,11 +1521,97 @@ def run_server(ctx: SetupContext) -> None:
 # Step 4: Google sign-in in the bridge browser
 # ---------------------------------------------------------------------------
 
-def _print_vnc_hint() -> None:
+def _print_vnc_hint(display: str = system.DISPLAY_NUM) -> None:
     print("  On a headless machine, view the virtual display over VNC:")
-    print("    # on this machine:  x11vnc -display :99 -localhost -nopw -once &")
+    print(f"    # on this machine:  x11vnc -display {display} -localhost -nopw -once &")
     print("    # on your laptop:   ssh -L 5900:127.0.0.1:5900 you@this-machine")
     print("    # then open a VNC viewer at localhost:5900")
+
+
+def _x_display_socket(display_num: int) -> Path:
+    return Path(f"/tmp/.X11-unix/X{display_num}")
+
+
+def _x_display_lock(display_num: int) -> Path:
+    return Path(f"/tmp/.X{display_num}-lock")
+
+
+def _x_display_answers(display_num: int) -> bool:
+    sock_path = _x_display_socket(display_num)
+    if not sock_path.exists():
+        return False
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        s.settimeout(1.0)
+        s.connect(str(sock_path))
+        return True
+    except OSError:
+        return False
+    finally:
+        s.close()
+
+
+def _ensure_headless_display(ctx: SetupContext, *, timeout_s: float = 10.0) -> str:
+    """Start (or reuse) a virtual Xvfb display via systemd user unit `system.DISPLAY_UNIT`.
+    Saves AGY_AT_HOME_DISPLAY in config and os.environ and returns the display string (e.g. ':99')."""
+    base_num = int(system.DISPLAY_NUM.lstrip(":"))
+
+    if _x_display_answers(base_num):
+        display = f":{base_num}"
+        os.environ["AGY_AT_HOME_DISPLAY"] = display
+        config.set_config_value("AGY_AT_HOME_DISPLAY", display, path=ctx.config_path)
+        return display
+
+    display_num = base_num
+    if _x_display_socket(display_num).exists() or _x_display_lock(display_num).exists():
+        chosen = None
+        for cand in range(base_num + 1, base_num + 101):
+            if not _x_display_socket(cand).exists() and not _x_display_lock(cand).exists():
+                chosen = cand
+                break
+        if chosen is None:
+            raise RuntimeError(f"no free X display number between :{base_num} and :{base_num + 100}")
+        display_num = chosen
+
+    xvfb = shutil.which("Xvfb")
+    if not xvfb:
+        raise RuntimeError("Xvfb is not installed (needed to start a virtual display on a headless machine)")
+
+    display = f":{display_num}"
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    unit_dir = (Path(xdg).expanduser() if xdg else Path.home() / ".config") / "systemd" / "user"
+    unit_dir.mkdir(parents=True, exist_ok=True)
+    unit_path = unit_dir / system.DISPLAY_UNIT
+    unit_text = (
+        "[Unit]\n"
+        "Description=AGY at Home virtual display (Xvfb)\n"
+        "\n"
+        "[Service]\n"
+        f"ExecStart={xvfb} {display} -screen 0 1280x800x24 -nolisten tcp\n"
+        "Restart=on-failure\n"
+        "\n"
+        "[Install]\n"
+        "WantedBy=default.target\n"
+    )
+    unit_path.write_text(unit_text)
+
+    sc = shutil.which("systemctl") or "systemctl"
+    subprocess.run([sc, "--user", "daemon-reload"], capture_output=True, text=True, timeout=15)
+    subprocess.run([sc, "--user", "reset-failed", system.DISPLAY_UNIT], capture_output=True, text=True, timeout=15)
+    r = subprocess.run([sc, "--user", "enable", "--now", system.DISPLAY_UNIT], capture_output=True, text=True, timeout=15)
+    if r.returncode != 0:
+        detail = (r.stderr or r.stdout).strip()
+        raise RuntimeError(f"failed to start {system.DISPLAY_UNIT} (exit {r.returncode}): {detail}")
+
+    deadline = time.monotonic() + timeout_s
+    while not _x_display_answers(display_num):
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"virtual display {display} did not start within {int(timeout_s)}s ({system.DISPLAY_UNIT})")
+        time.sleep(0.2)
+
+    os.environ["AGY_AT_HOME_DISPLAY"] = display
+    config.set_config_value("AGY_AT_HOME_DISPLAY", display, path=ctx.config_path)
+    return display
 
 
 def check_sign_in(ctx: SetupContext) -> tuple[bool, str]:
@@ -1433,18 +1628,26 @@ def run_sign_in(ctx: SetupContext) -> None:
     from agy_at_home import bridge
 
     connector = ctx.answers.get("connector") or os.environ.get("AGY_AT_HOME_CONNECTOR") or DEFAULT_CONNECTOR
+    headless_display = ""
     while True:
         if _is_headless():
-            warn_line("No display detected (headless machine); starting the bridge browser on a virtual display.")
-            _print_vnc_hint()
+            warn_line("No display detected (headless machine); starting a virtual display for the bridge browser.")
+            try:
+                headless_display = _ensure_headless_display(ctx)
+                ok_line(f"Virtual display ready on {headless_display} ({system.DISPLAY_UNIT})")
+                _print_vnc_hint(headless_display)
+            except Exception as e:
+                fail_line(f"Could not start virtual display: {e}")
+                ctx.wait_enter("Fix the display issue and press Enter to retry... ")
+                continue
 
         try:
             bridge.ensure_browser()
             ok_line("Bridge browser is running")
         except Exception as e:
             fail_line(f"Could not start the bridge browser: {e}")
-            if _is_headless():
-                _print_vnc_hint()
+            if headless_display or _is_headless():
+                _print_vnc_hint(headless_display or system.DISPLAY_NUM)
             ctx.wait_enter("Fix the browser issue and press Enter to retry... ")
             continue
 
@@ -1458,10 +1661,9 @@ def run_sign_in(ctx: SetupContext) -> None:
         if not email:
             print("\nSign in to Google in the bridge browser window (https://gemini.google.com).")
             print("Use a personal Google account (18+, US, Gemini Apps History on, English).")
-            if not ctx.yes:
-                ctx.wait_enter("Press Enter once you have signed in... ")
+            ctx.wait_enter("Press Enter once you have signed in... ")
             detected2 = bridge.detect_signed_in_account()
-            if detected2:
+            if detected2 and detected2.lower() != (detected or "").lower():
                 email = detected2
             else:
                 default_acct = ctx.answers.get("account") or os.environ.get("AGY_AT_HOME_ACCOUNT", "")
@@ -1591,7 +1793,7 @@ def format_connector_box(
     copied_to_clipboard: bool = False,
 ) -> str:
     prefix = (url_prefix or DEFAULT_URL_PREFIX).rstrip("/")
-    clip_note = "   (copied to the clipboard)" if copied_to_clipboard else ""
+    step2_note = '       (copied to the clipboard)  then "Next"' if copied_to_clipboard else '       then "Next"'
     open_line = (
         "The Connectors page is open in the browser window."
         if opened_in_browser
@@ -1601,7 +1803,8 @@ def format_connector_box(
         f"Connect Gemini (your part), account {account}",
         open_line,
         '  1. Click "+" (Create custom app) at the top right',
-        f'  2. MCP Server URL:  {mcp_url}{clip_note}   then "Next"',
+        f'  2. MCP Server URL:  {mcp_url}',
+        step2_note,
         '  3. Tick "I understand and accept…", then "Connect"',
         '  4. Google: "Link your Google Account and …": click "Agree and continue"',
         '  5. "Authorize AGY at Home" page from this machine:',
@@ -1624,7 +1827,7 @@ def format_permissions_hint(url_prefix: str, connector_name: str) -> str:
 def _open_url_in_bridge_browser(url: str) -> bool:
     from agy_at_home import bridge
     # A new tab: "open" would navigate whatever tab is active, which may be one the user is working in.
-    cmd = [*config.AGENT_BROWSER, "--session", "agyh-setup", "--cdp", str(config.CDP_PORT), "tab", "new", url]
+    cmd = [*config.AGENT_BROWSER, "--session", "agyh-setup", "--cdp", str(config.CDP_PORT), "--pin-tab", "tab", "new", url]
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=30, env=bridge._env())
         return r.returncode == 0

@@ -39,6 +39,8 @@ class SystemUserAndRootTest(unittest.TestCase):
         self.assertIn("aryan", out)
         self.assertIn("agy-at-home setup", out)
         self.assertIn("sudo", out.lower())
+        self.assertIn("It asks for your password itself", out)
+        self.assertNotIn("Setup asks", out)
 
     def test_refuse_root_without_sudo_user(self):
         err = io.StringIO()
@@ -49,8 +51,11 @@ class SystemUserAndRootTest(unittest.TestCase):
              redirect_stderr(err):
             rc = system.refuse_root("agy-at-home uninstall")
         self.assertEqual(rc, 2)
-        self.assertIn("normal user", err.getvalue())
-        self.assertIn("agy-at-home uninstall", err.getvalue())
+        out = err.getvalue()
+        self.assertIn("normal user", out)
+        self.assertIn("agy-at-home uninstall", out)
+        self.assertIn("It asks for your password itself", out)
+        self.assertNotIn("Setup asks", out)
 
 
 class RunSudoAndStreamedTest(unittest.TestCase):
@@ -133,18 +138,27 @@ class PortHelpersTest(unittest.TestCase):
             with mock.patch.object(Path, "read_text", return_value="0::/user.slice/other.service\n"):
                 self.assertFalse(system.is_our_server_pid(999))
 
-    def test_port_is_ours_falls_back_to_server_env_when_ss_has_no_pid(self):
+    def test_port_is_ours_falls_back_only_when_ss_unavailable_not_foreign_listener(self):
         with tempfile.TemporaryDirectory() as td:
             env_file = Path(td) / "server.env"
             env_file.write_text("PORT=8792\n")
             show_out = "ActiveState=active\nMainPID=500\nControlGroup=/user.slice/agy\n"
+            # When ss is unavailable/fails -> fallback to ActiveState + server.env PORT
             with mock.patch.dict(os.environ, {"AGY_AT_HOME_SERVER_ENV": str(env_file)}), \
                  mock.patch.object(system, "port_bindable", return_value=False), \
-                 mock.patch.object(system, "listener_info", return_value=("", None)), \
+                 mock.patch.object(system, "_ss_listener_info", return_value=(False, "", None)), \
                  mock.patch("shutil.which", return_value="/usr/bin/systemctl"), \
                  mock.patch("subprocess.run", return_value=mock.Mock(returncode=0, stdout=show_out)):
                 self.assertTrue(system.port_is_ours(8792))
                 self.assertFalse(system.port_is_ours(8791))
+
+            # When ss ran cleanly with no visible PID (foreign/root listener) -> must return False
+            with mock.patch.dict(os.environ, {"AGY_AT_HOME_SERVER_ENV": str(env_file)}), \
+                 mock.patch.object(system, "port_bindable", return_value=False), \
+                 mock.patch.object(system, "_ss_listener_info", return_value=(True, "", None)), \
+                 mock.patch("shutil.which", return_value="/usr/bin/systemctl"), \
+                 mock.patch("subprocess.run", return_value=mock.Mock(returncode=0, stdout=show_out)):
+                self.assertFalse(system.port_is_ours(8792))
 
     def test_pick_port_free_own_and_occupied(self):
         with mock.patch.object(system, "port_bindable", return_value=True):
@@ -158,7 +172,8 @@ class PortHelpersTest(unittest.TestCase):
 
         with mock.patch.object(system, "port_bindable", side_effect=lambda p: p == 8793), \
              mock.patch.object(system, "port_is_ours", return_value=False), \
-             mock.patch.object(system, "listener_info", return_value=("vm-mcp", 4123)):
+             mock.patch.object(system, "listener_info", return_value=("vm-mcp", 4123)), \
+             mock.patch.object(system, "_pid_systemd_unit", return_value=""):
             c = system.pick_port(8791)
             self.assertEqual(c, system.PortChoice(port=8793, changed=True, occupied_by="vm-mcp (pid 4123)", reused_own=False))
 
@@ -167,6 +182,33 @@ class PortHelpersTest(unittest.TestCase):
              mock.patch.object(system, "listener_info", return_value=("", None)):
             with self.assertRaises(RuntimeError):
                 system.pick_port(8791, max_port=8793)
+
+    def test_pick_port_names_systemd_unit_from_cgroup(self):
+        cg_service = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/vm-mcp.service\n"
+        with mock.patch.object(system, "port_bindable", side_effect=lambda p: p == 8792), \
+             mock.patch.object(system, "port_is_ours", return_value=False), \
+             mock.patch.object(system, "listener_info", return_value=("python", 1372)), \
+             mock.patch.object(Path, "read_text", return_value=cg_service):
+            c = system.pick_port(8791)
+        self.assertEqual(c, system.PortChoice(port=8792, changed=True, occupied_by="vm-mcp.service (pid 1372)", reused_own=False))
+
+        # Ignore user@<uid>.service wrapper and fall back to process name
+        cg_user_only = "0::/user.slice/user-1000.slice/user@1000.service/init.scope\n"
+        with mock.patch.object(system, "port_bindable", side_effect=lambda p: p == 8792), \
+             mock.patch.object(system, "port_is_ours", return_value=False), \
+             mock.patch.object(system, "listener_info", return_value=("python", 1372)), \
+             mock.patch.object(Path, "read_text", return_value=cg_user_only):
+            c2 = system.pick_port(8791)
+        self.assertEqual(c2.occupied_by, "python (pid 1372)")
+
+    def test_tailscale_serve_status_use_sudo(self):
+        with mock.patch("shutil.which", side_effect=lambda x: f"/usr/bin/{x}"), \
+             mock.patch("subprocess.run", return_value=mock.Mock(returncode=0, stdout="{}")) as run_mock:
+            self.assertEqual(system.tailscale_serve_status(use_sudo=True), "{}")
+        run_mock.assert_called_once_with(
+            ["/usr/bin/sudo", "/usr/bin/tailscale", "serve", "status", "--json"],
+            capture_output=True, text=True, timeout=10,
+        )
 
 
 class FunnelHelpersTest(unittest.TestCase):
