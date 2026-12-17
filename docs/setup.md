@@ -56,10 +56,14 @@ Press Enter to accept each default. On a fresh run, **`agy-at-home setup`** prin
 
 1. **Requirements** (`requirements`) — checks Python 3.10+, Node.js 18+, `agent-browser`, `uv`, `bubblewrap`, systemd user session, a Chromium-based browser (and `Xvfb` on headless machines). If anything is missing, prints the exact commands and asks once: `Install what's missing now? [Y/n]`, runs them (using `sudo` only where needed), and re-checks automatically.
 2. **Access & public URL** (`access_url`) — picks a free local port (starting at `8791`, moving to `8792+` if another program holds it), then offers the recommended default:
-   `Recommended: full access + Tailscale Funnel — Press Enter to use this, or type c to choose:`
-   Typing `c` lets you pick sandboxed mode or another tunnel (Cloudflare named tunnel, ngrok static domain, custom reverse proxy, or a temporary Cloudflare quick tunnel). For Tailscale, setup asks once before running any root steps (`install Tailscale`, `enable --now tailscaled`, `tailscale set --operator=$USER`), runs `tailscale up` (streaming any login URL), and enables Funnel on an unused HTTPS port (`443`, `8443`, or `10000`) without touching other services.
+   ```text
+   Recommended: full access (the model can read/edit files and run commands as you, never sudo)
+                + Tailscale Funnel (free, permanent HTTPS address)
+   Press Enter to use this, or type c to choose: 
+   ```
+   Typing `c` lets you pick sandboxed mode or another tunnel (Cloudflare named tunnel, ngrok static domain, custom reverse proxy, or a temporary Cloudflare quick tunnel). For Tailscale, setup asks once before running any root steps (`install Tailscale`, `start tailscaled`, `let <user> manage Tailscale without sudo`), runs `tailscale up` (streaming any login URL), and enables Funnel on an unused HTTPS port (`443`, `8443`, or `10000`) without touching other services.
 3. **MCP server** (`server`) — re-checks the port (updating the tunnel automatically if it changed), runs `server/install.sh` (resetting any failed state first), verifies local and public `/health`, and offers `loginctl enable-linger` via `sudo`.
-4. **Google sign-in** (`sign_in`) — opens `https://gemini.google.com` in the bridge browser (with VNC instructions if headless). If already signed in, asks `Signed in as you@gmail.com. Use this account? [Y/n]`; otherwise waits for you to sign in, detects the account, probes it, and saves `AGY_AT_HOME_ACCOUNT`.
+4. **Google sign-in** (`sign_in`) — opens `https://gemini.google.com` in the bridge browser. On headless machines, setup starts a virtual display (`agy-at-home-display.service`, Xvfb on `:99`), saves `AGY_AT_HOME_DISPLAY=:99` in `~/.config/agy-at-home/config`, and prints `x11vnc` + SSH tunnel instructions so you can view it. If already signed in, asks `Signed in as you@gmail.com. Use this account? [Y/n]`; otherwise waits for you to sign in, detects the account, probes it, and saves `AGY_AT_HOME_ACCOUNT`.
 5. **Plan check** (`plan`) — reuses the account probe to check available modes and Task mode, and saves `AGY_AT_HOME_MODEL` (`deep` or `auto`).
 6. **Connect Gemini (your part)** (`connector`) — opens `<url_prefix>/customize/connectors` in the bridge browser, copies `<public-url>/mcp` to the clipboard, and prints the six screens and your passphrase:
    1. Click **+** (Create custom app) at the top right
@@ -147,14 +151,14 @@ agy-at-home uninstall --keep-config    # keeps ~/.config/agy-at-home (config, se
 agy-at-home uninstall --yes            # skips the confirmation prompt
 ```
 
-`agy-at-home uninstall` stops and removes `agy-at-home-server.service` and `agy-at-home-tunnel.service`, turns off AGY at Home's Tailscale Funnel mapping (without touching other Funnel/Serve entries), removes `~/.cloudflared/agy-at-home.yml` if setup wrote it, removes cache/state/config folders, and removes the installed binaries (asking for `sudo` only for `/usr/local`). It never deletes your cloned repo or custom browser profiles outside `~/.config/agy-at-home`, and prints the remaining manual steps (removing **AGY at Home** in Gemini, removing your ACP client entry, deleting the repo folder, and disabling linger if nothing else needs it).
+`agy-at-home uninstall` stops and removes `agy-at-home-server.service`, `agy-at-home-tunnel.service`, and `agy-at-home-display.service` (if installed on a headless machine), turns off AGY at Home's Tailscale Funnel mapping (without touching other Funnel/Serve entries), removes `~/.cloudflared/agy-at-home.yml` if setup wrote it, removes cache/state/config folders, and removes the installed binaries (asking for `sudo` only for `/usr/local`). It never deletes your cloned repo or custom browser profiles outside `~/.config/agy-at-home`, and prints the remaining manual steps (removing **AGY at Home** in Gemini, removing your ACP client entry, deleting the repo folder, and disabling linger if nothing else needs it).
 
 Manual fallback (if `agy-at-home` is no longer on `PATH`):
 
 ```bash
-systemctl --user disable --now agy-at-home-server.service agy-at-home-tunnel.service
-systemctl --user reset-failed agy-at-home-server.service agy-at-home-tunnel.service
-rm -f ~/.config/systemd/user/agy-at-home-server.service ~/.config/systemd/user/agy-at-home-tunnel.service
+systemctl --user disable --now agy-at-home-server.service agy-at-home-tunnel.service agy-at-home-display.service
+systemctl --user reset-failed agy-at-home-server.service agy-at-home-tunnel.service agy-at-home-display.service
+rm -f ~/.config/systemd/user/agy-at-home-server.service ~/.config/systemd/user/agy-at-home-tunnel.service ~/.config/systemd/user/agy-at-home-display.service
 systemctl --user daemon-reload
 tailscale funnel --https=443 off                 # use the port AGY at Home used; never `tailscale funnel reset`
 sudo rm -rf /usr/local/lib/agy-at-home /usr/local/bin/agy-at-home /usr/local/bin/agy-at-home-inbox
@@ -242,6 +246,18 @@ The bridge drives the Gemini web app over CDP using a dedicated profile (`~/.con
 
 #### Headless server (virtual display + VNC)
 
+`agy-at-home setup` handles the virtual display automatically on headless machines: it installs `xvfb`, starts `agy-at-home-display.service` running `Xvfb` on `:99`, and saves `AGY_AT_HOME_DISPLAY=:99` in `~/.config/agy-at-home/config`. You only need `x11vnc` and an SSH tunnel to view `:99` while signing in to Google and adding the connector:
+
+```bash
+# on the server
+x11vnc -display :99 -localhost -nopw -once &
+# on your own computer
+ssh -L 5900:127.0.0.1:5900 you@your-server
+# then point a VNC viewer at localhost:5900
+```
+
+If you are setting up the virtual display by hand instead of using `agy-at-home setup`:
+
 ```bash
 sudo apt install xvfb x11vnc
 mkdir -p ~/.config/systemd/user
@@ -260,15 +276,7 @@ systemctl --user daemon-reload
 systemctl --user enable --now agy-at-home-display
 ```
 
-Add `AGY_AT_HOME_DISPLAY=:99` to `~/.config/agy-at-home/config`. To view `:99` for sign-in over SSH:
-
-```bash
-# on the server
-x11vnc -display :99 -localhost -nopw -once &
-# on your own computer
-ssh -L 5900:127.0.0.1:5900 you@your-server
-# then point a VNC viewer at localhost:5900
-```
+Then add `AGY_AT_HOME_DISPLAY=:99` to `~/.config/agy-at-home/config`.
 
 #### Sign in to Google
 

@@ -15,7 +15,7 @@ cd "$(dirname "$0")"
 REPO_DIR="$(pwd)"
 
 usage() {
-  sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,12p' "./$(basename "$0")" | sed 's/^# \{0,1\}//'
 }
 
 RUN_SERVER=0

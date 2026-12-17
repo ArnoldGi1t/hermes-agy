@@ -42,6 +42,7 @@ class UninstallPlan:
     cdp_running_port: str | None
     repo_dir: Path | None
     current_user: str
+    skipped_dirs: list[tuple[str, str]] = dataclasses.field(default_factory=list)
 
     @property
     def has_removals(self) -> bool:
@@ -105,13 +106,48 @@ def _inside_git_checkout(path: Path) -> bool:
     except OSError:
         resolved = path
     home = Path.home().resolve()
+    if resolved == home:
+        return False
     cur = resolved if resolved.is_dir() else resolved.parent
     while True:
-        if (cur / ".git").exists():
-            return True
         if cur == home or cur == cur.parent:
             return False
+        if (cur / ".git").exists():
+            return True
         cur = cur.parent
+
+
+def _is_safe_removal_dir(path: Path) -> bool:
+    """False for relative paths, /, $HOME, any ancestor of $HOME, or standard XDG root dirs."""
+    if not path.is_absolute():
+        return False
+    try:
+        resolved = path.resolve()
+        home = Path.home().resolve()
+    except OSError:
+        return False
+    if resolved == resolved.parent or resolved == home:
+        return False
+    if _is_relative_to(home, resolved):
+        return False
+    protected: set[Path] = set()
+    for p in (
+        _config_home(),
+        _state_home(),
+        Path.home() / ".cache",
+        Path.home() / ".local",
+    ):
+        try:
+            protected.add(p.resolve())
+        except OSError:
+            pass
+    xdg_cache = os.environ.get("XDG_CACHE_HOME")
+    if xdg_cache:
+        try:
+            protected.add(Path(xdg_cache).expanduser().resolve())
+        except OSError:
+            pass
+    return resolved not in protected
 
 
 def _needs_sudo(path: Path) -> bool:
@@ -200,7 +236,7 @@ def build_plan(*, keep_config: bool = False) -> UninstallPlan:
     unit_dir = _systemd_user_dir()
     units: list[str] = []
     unit_files: list[Path] = []
-    for unit in (system.SERVER_UNIT, system.TUNNEL_UNIT):
+    for unit in (system.SERVER_UNIT, system.TUNNEL_UNIT, system.DISPLAY_UNIT):
         uf = unit_dir / unit
         exists = _path_exists(uf)
         if exists:
@@ -212,21 +248,28 @@ def build_plan(*, keep_config: bool = False) -> UninstallPlan:
     funnel_disable: list[int] = []
     funnel_manual: list[tuple[int, str]] = []
     our_port: int | None = None
+    env_port = _as_int(server_env.get("PORT"))
+    setup_port = _as_int(setup_answers.get("port"))
+    env_url = server_env.get("PUBLIC_URL", "").rstrip("/")
+    setup_url = str(setup_answers.get("public_url") or "").rstrip("/")
     if setup_file.exists() or server_env_file.exists():
-        our_port = _as_int(setup_answers.get("port")) or _as_int(server_env.get("PORT"))
+        our_port = env_port if env_port is not None else setup_port
     if our_port is not None:
         dns = _tailscale_dns()
         raw = system.tailscale_serve_status() if dns else ""
         if dns and raw:
             matches = system.find_our_funnel_ports(raw, dns, our_port)
-            pub_url = server_env.get("PUBLIC_URL", "").rstrip("/")
+            port_disagrees = env_port is not None and setup_port is not None and env_port != setup_port
+            url_disagrees = bool(env_url) and bool(setup_url) and env_url != setup_url
+            config_disagrees = port_disagrees or url_disagrees
             for hp, shared in matches:
                 setup_proves = (
-                    setup_answers.get("tunnel_type") == "tailscale"
+                    not config_disagrees
+                    and setup_answers.get("tunnel_type") == "tailscale"
                     and _as_int(setup_answers.get("funnel_https_port")) == hp
                 )
-                env_proves = bool(pub_url) and pub_url == system.funnel_url(dns, hp)
-                if not shared and (setup_proves or env_proves):
+                env_proves = bool(env_url) and env_url == system.funnel_url(dns, hp)
+                if not shared and (env_proves or setup_proves):
                     funnel_disable.append(hp)
                 else:
                     reason = "shared with other handlers" if shared else "ownership not confirmed in config"
@@ -238,28 +281,46 @@ def build_plan(*, keep_config: bool = False) -> UninstallPlan:
     cloudflared_tunnel_name = _cloudflared_tunnel_name(cf_yml) if cloudflared_config else None
 
     # 4. Cache, state, and config directories
+    skipped_dirs: list[tuple[str, str]] = []
     raw_state = server_env.get("STATE_DIR")
+    state_dir: Path | None = None
     if raw_state:
-        state_dir = Path(raw_state).expanduser()
-        if not state_dir.is_absolute():
-            srv_dir = user_conf.get("AGY_AT_HOME_SERVER_DIR") or setup_answers.get("server_dir")
+        cand_state = Path(raw_state).expanduser()
+        if not cand_state.is_absolute():
+            srv_dir = (
+                user_conf.get("AGY_AT_HOME_SERVER_DIR")
+                or os.environ.get("AGY_AT_HOME_SERVER_DIR")
+                or setup_answers.get("server_dir")
+            )
             if srv_dir:
-                state_dir = Path(srv_dir).expanduser() / state_dir
+                state_dir = Path(srv_dir).expanduser() / cand_state
+            else:
+                skipped_dirs.append((raw_state, "relative STATE_DIR with unknown server folder"))
+        else:
+            state_dir = cand_state
     else:
         state_dir = _state_home() / "agy-at-home"
 
     cache_dir = _cache_dir()
     user_dirs: list[Path] = []
     for d in (cache_dir, state_dir):
-        if _path_exists(d) and not _inside_git_checkout(d) and d not in user_dirs:
+        if d is None or not _path_exists(d) or _inside_git_checkout(d):
+            continue
+        if not _is_safe_removal_dir(d):
+            skipped_dirs.append((str(d), "refusing to remove shared or root directory"))
+            continue
+        if d not in user_dirs:
             user_dirs.append(d)
 
     kept_config_dir: Path | None = None
     if keep_config:
         if _path_exists(conf_dir):
             kept_config_dir = conf_dir
-    elif _path_exists(conf_dir) and not _inside_git_checkout(conf_dir) and conf_dir not in user_dirs:
-        user_dirs.append(conf_dir)
+    elif _path_exists(conf_dir) and not _inside_git_checkout(conf_dir):
+        if not _is_safe_removal_dir(conf_dir):
+            skipped_dirs.append((str(conf_dir), "refusing to remove shared or root directory"))
+        elif conf_dir not in user_dirs:
+            user_dirs.append(conf_dir)
 
     # Custom browser profile outside ~/.config/agy-at-home is never deleted
     raw_profile = user_conf.get("AGY_AT_HOME_BROWSER_PROFILE") or os.environ.get("AGY_AT_HOME_BROWSER_PROFILE")
@@ -312,6 +373,7 @@ def build_plan(*, keep_config: bool = False) -> UninstallPlan:
         cdp_running_port=cdp_running_port,
         repo_dir=repo_dir,
         current_user=system.current_user(),
+        skipped_dirs=skipped_dirs,
     )
 
 
@@ -342,6 +404,8 @@ def print_plan(plan: UninstallPlan) -> None:
     for hp, reason in plan.funnel_ports_manual:
         print(f"  - Leave Tailscale Funnel port {hp} untouched ({reason}); turn off manually:")
         print(f"      tailscale funnel --https={hp} off")
+    for path_str, reason in plan.skipped_dirs:
+        print(f"  - Warning: skipping folder {path_str} ({reason}); clean up manually if needed")
     if plan.cdp_running_port:
         print(
             f"\nWarning: the bridge browser is running on CDP port {plan.cdp_running_port}. "
@@ -438,6 +502,8 @@ def print_manual_steps(plan: UninstallPlan) -> None:
         print(f"  - Cloudflare tunnel: cloudflared tunnel delete {plan.cloudflared_tunnel_name}")
     for hp, _ in plan.funnel_ports_manual:
         print(f"  - Tailscale Funnel: tailscale funnel --https={hp} off")
+    for path_str, reason in plan.skipped_dirs:
+        print(f"  - Skipped folder ({reason}): {path_str}")
     if plan.kept_browser_profile:
         print(f"  - Custom browser profile (kept): {plan.kept_browser_profile}")
     if plan.kept_config_dir:

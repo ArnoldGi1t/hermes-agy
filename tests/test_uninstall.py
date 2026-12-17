@@ -181,6 +181,8 @@ class UninstallTest(unittest.TestCase):
                 )
             if cmd[:3] == ["tailscale", "funnel", "--https=443"]:
                 return subprocess.CompletedProcess(cmd, 0, "", "")
+            if cmd[:4] == ["systemctl", "--user", "show", system.DISPLAY_UNIT]:
+                return subprocess.CompletedProcess(cmd, 0, "LoadState=not-found\nActiveState=inactive\n", "")
             return subprocess.CompletedProcess(cmd, 0, "LoadState=loaded\nActiveState=active\n", "")
 
         out = io.StringIO()
@@ -344,12 +346,167 @@ class UninstallTest(unittest.TestCase):
             plan = uninstall.build_plan()
         self.assertNotIn(inside_cache, plan.user_dirs_remove)
 
+    def test_dotfiles_home_git_does_not_block_uninstall(self):
+        self._populate_standard_install()
+        (self.home / ".git").mkdir()
+        with (
+            mock.patch("shutil.which", return_value="/usr/bin/fake"),
+            mock.patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0, "", "")),
+        ):
+            plan = uninstall.build_plan()
+        self.assertIn(self.cache_dir, plan.user_dirs_remove)
+        self.assertIn(self.state_dir, plan.user_dirs_remove)
+        self.assertIn(self.conf_dir, plan.user_dirs_remove)
+        self.assertIn(self.local_lib, plan.install_paths_plain)
+        self.assertIn(self.local_bin / "agy-at-home", plan.install_paths_plain)
+
+    def test_relative_state_dir_with_unknown_server_dir_is_skipped(self):
+        self.conf_dir.mkdir(parents=True)
+        (self.conf_dir / "server.env").write_text("PORT=8791\nSTATE_DIR=state\n")
+        cwd_dir = Path(self._tmp.name) / "some_cwd"
+        cwd_state = cwd_dir / "state"
+        cwd_state.mkdir(parents=True)
+        (cwd_state / "keep.txt").write_text("do not delete\n")
+        old_cwd = os.getcwd()
+        try:
+            os.chdir(cwd_dir)
+            with (
+                mock.patch.dict(os.environ, {"AGY_AT_HOME_SERVER_DIR": ""}, clear=False),
+                mock.patch("shutil.which", return_value=None),
+            ):
+                plan = uninstall.build_plan()
+        finally:
+            os.chdir(old_cwd)
+        self.assertNotIn(Path("state"), plan.user_dirs_remove)
+        self.assertNotIn(cwd_state, plan.user_dirs_remove)
+        self.assertTrue(any(p == "state" for p, _ in plan.skipped_dirs))
+        self.assertTrue((cwd_state / "keep.txt").exists())
+
+    def test_unsafe_broad_removal_dirs_are_rejected(self):
+        self.conf_dir.mkdir(parents=True)
+        for bad in (
+            Path("/"),
+            self.home,
+            self.home.parent,
+            self.home / ".config",
+            self.home / ".local" / "state",
+            self.home / ".cache",
+            self.home / ".local",
+        ):
+            self.assertFalse(uninstall._is_safe_removal_dir(bad), f"expected unsafe: {bad}")
+
+        # Misconfigured AGY_AT_HOME_CACHE=$HOME and STATE_DIR=~/.config must be skipped with warning
+        (self.home / ".config").mkdir(parents=True, exist_ok=True)
+        (self.conf_dir / "server.env").write_text(f"STATE_DIR={self.home / '.config'}\n")
+        with (
+            mock.patch.dict(os.environ, {"AGY_AT_HOME_CACHE": str(self.home)}),
+            mock.patch("shutil.which", return_value=None),
+        ):
+            plan = uninstall.build_plan()
+        self.assertNotIn(self.home, plan.user_dirs_remove)
+        self.assertNotIn(self.home / ".config", plan.user_dirs_remove)
+        skipped_paths = {p for p, _ in plan.skipped_dirs}
+        self.assertIn(str(self.home), skipped_paths)
+        self.assertIn(str(self.home / ".config"), skipped_paths)
+
+    def test_server_env_port_precedence_over_stale_setup_json(self):
+        self._populate_standard_install()
+        # server.env moved to 8795 + :8443; setup.json still has stale 8792 + :443
+        (self.conf_dir / "server.env").write_text(
+            f"PUBLIC_URL=https://box.tail.ts.net:8443\nPORT=8795\nSTATE_DIR={self.state_dir}\n"
+        )
+        seen_ports: list[int] = []
+
+        def fake_find(raw, dns, port):
+            seen_ports.append(port)
+            return [(8443, False)] if port == 8795 else [(443, False)]
+
+        def fake_run(cmd, *args, **kwargs):
+            if cmd[:3] == ["tailscale", "status", "--json"]:
+                return subprocess.CompletedProcess(
+                    cmd, 0, json.dumps({"Self": {"DNSName": "box.tail.ts.net."}}), ""
+                )
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with (
+            mock.patch("shutil.which", return_value="/usr/bin/fake"),
+            mock.patch("subprocess.run", side_effect=fake_run),
+            mock.patch.object(system, "tailscale_serve_status", return_value="{}"),
+            mock.patch.object(system, "find_our_funnel_ports", side_effect=fake_find),
+        ):
+            plan = uninstall.build_plan()
+
+        self.assertEqual(seen_ports, [8795])
+        self.assertEqual(plan.funnel_ports_disable, [8443])
+        self.assertEqual(plan.funnel_ports_manual, [])
+
+    def test_disagreeing_server_env_and_setup_json_requires_env_proves(self):
+        self._populate_standard_install()
+        # server.env switched to a non-Tailscale URL on port 8795; stale setup.json still says tailscale:443
+        (self.conf_dir / "server.env").write_text(
+            f"PUBLIC_URL=https://mcp.example.com\nPORT=8795\nSTATE_DIR={self.state_dir}\n"
+        )
+
+        def fake_run(cmd, *args, **kwargs):
+            if cmd[:3] == ["tailscale", "status", "--json"]:
+                return subprocess.CompletedProcess(
+                    cmd, 0, json.dumps({"Self": {"DNSName": "box.tail.ts.net."}}), ""
+                )
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with (
+            mock.patch("shutil.which", return_value="/usr/bin/fake"),
+            mock.patch("subprocess.run", side_effect=fake_run),
+            mock.patch.object(system, "tailscale_serve_status", return_value="{}"),
+            mock.patch.object(system, "find_our_funnel_ports", return_value=[(443, False)]),
+        ):
+            plan = uninstall.build_plan()
+
+        self.assertEqual(plan.funnel_ports_disable, [])
+        self.assertEqual(len(plan.funnel_ports_manual), 1)
+        self.assertEqual(plan.funnel_ports_manual[0][0], 443)
+
+    def test_uninstall_removes_display_unit(self):
+        self._populate_standard_install()
+        (self.unit_dir / system.DISPLAY_UNIT).write_text("[Unit]\n")
+        calls: list[list[str]] = []
+
+        def fake_run(cmd, *args, **kwargs):
+            calls.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0, "LoadState=loaded\nActiveState=active\n", "")
+
+        with (
+            mock.patch("shutil.which", return_value="/usr/bin/fake"),
+            mock.patch("subprocess.run", side_effect=fake_run),
+            redirect_stdout(io.StringIO()),
+        ):
+            rc = uninstall.run_uninstall(yes=True)
+
+        self.assertEqual(rc, 0)
+        self.assertIn(
+            ["systemctl", "--user", "disable", "--now", system.SERVER_UNIT, system.TUNNEL_UNIT, system.DISPLAY_UNIT],
+            calls,
+        )
+        self.assertIn(
+            ["systemctl", "--user", "reset-failed", system.SERVER_UNIT, system.TUNNEL_UNIT, system.DISPLAY_UNIT],
+            calls,
+        )
+        self.assertFalse((self.unit_dir / system.DISPLAY_UNIT).exists())
+
 
 class DoctorChangesTest(unittest.TestCase):
-    def _run_doctor(self, *, euid: int, health_code: int, port_is_ours: bool, unit_found: bool = True):
+    def _run_doctor(
+        self,
+        *,
+        euid: int,
+        health_code: int,
+        port_is_ours: bool,
+        unit_found: bool = True,
+        unit: str = "agy-at-home-server",
+    ):
         out = io.StringIO()
         fake_info = {
-            "unit": "agy-at-home-server",
+            "unit": unit,
             "unit_found": unit_found,
             "dir": "/tmp/server",
             "env_file": "/tmp/server.env",
@@ -361,12 +518,17 @@ class DoctorChangesTest(unittest.TestCase):
                 return (health_code, '{"ok": true}' if health_code == 200 else "refused")
             return (0, "refused")
 
+        def fake_subproc(cmd, *args, **kwargs):
+            if "is-active" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, "active\n", "")
+            return subprocess.CompletedProcess(cmd, 0, "--task --window\n", "")
+
         with (
             mock.patch("os.geteuid", return_value=euid),
             mock.patch.object(config, "server_install", return_value=fake_info),
             mock.patch.object(doctor, "_get", side_effect=fake_get),
             mock.patch.object(system, "port_is_ours", return_value=port_is_ours) as m_ours,
-            mock.patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0, "active\n--task --window\n", "")),
+            mock.patch("subprocess.run", side_effect=fake_subproc),
             mock.patch("shutil.which", return_value="/usr/local/bin/agy-at-home-inbox"),
             mock.patch.object(doctor, "_browser_binary", return_value="/usr/bin/chromium"),
             mock.patch.object(doctor, "_browser_profile", return_value=Path("/tmp/no-profile")),
@@ -394,6 +556,81 @@ class DoctorChangesTest(unittest.TestCase):
         m_ours.assert_called_once_with(8791, unit="agy-at-home-server.service")
         self.assertIn("answers on http://127.0.0.1:8791/health", text)
         self.assertNotIn("another program answers", text)
+
+    def test_doctor_without_systemd_warns_instead_of_failing(self):
+        rc, text, m_ours = self._run_doctor(euid=1000, health_code=200, port_is_ours=False, unit_found=False)
+        self.assertEqual(rc, 0)
+        m_ours.assert_not_called()
+        self.assertIn("could not verify unit ownership without systemd", text)
+        self.assertNotIn("another program answers", text)
+
+    def test_doctor_no_double_service_suffix(self):
+        rc, text, m_ours = self._run_doctor(
+            euid=1000, health_code=200, port_is_ours=True, unit_found=True, unit="vm-mcp.service"
+        )
+        self.assertEqual(rc, 0)
+        m_ours.assert_called_once_with(8791, unit="vm-mcp.service")
+        self.assertIn("vm-mcp.service is running", text)
+        self.assertNotIn(".service.service", text)
+
+    def test_doctor_browser_profile_reads_env_dynamically(self):
+        with mock.patch.dict(os.environ, {"AGY_AT_HOME_BROWSER_PROFILE": "/tmp/custom-prof-test"}):
+            self.assertEqual(doctor._browser_profile(), Path("/tmp/custom-prof-test"))
+
+
+class InstallerScriptTest(unittest.TestCase):
+    REPO = Path(__file__).resolve().parent.parent
+
+    def test_help_via_relative_path_with_directory(self):
+        r1 = subprocess.run(
+            ["./server/install.sh", "--help"],
+            cwd=self.REPO,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        self.assertIn("Set up the AGY at Home MCP server", r1.stdout)
+        self.assertNotIn("No such file", r1.stderr)
+
+        r2 = subprocess.run(
+            [f"./{self.REPO.name}/install.sh", "--help"],
+            cwd=self.REPO.parent,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        self.assertIn("Install AGY at Home", r2.stdout)
+        self.assertNotIn("No such file", r2.stderr)
+
+    def test_server_install_rejects_invalid_port(self):
+        with tempfile.TemporaryDirectory() as td:
+            fake_bin = Path(td) / "bin"
+            fake_bin.mkdir()
+            for tool in ("uv", "bwrap", "systemctl"):
+                p = fake_bin / tool
+                p.write_text("#!/bin/sh\nexit 0\n")
+                p.chmod(0o755)
+            env = dict(
+                os.environ,
+                PATH=f"{fake_bin}:{os.environ.get('PATH', '')}",
+                XDG_CONFIG_HOME=str(Path(td) / "conf"),
+                XDG_STATE_HOME=str(Path(td) / "state"),
+                PORT="notaport",
+            )
+            r = subprocess.run(
+                ["./server/install.sh", "https://example.ts.net", "full"],
+                cwd=self.REPO,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(r.returncode, 1)
+            self.assertIn("invalid PORT value", r.stderr)
+            self.assertNotIn("Traceback", r.stderr)
+            self.assertNotIn("is used by another program", r.stderr)
 
 
 if __name__ == "__main__":
