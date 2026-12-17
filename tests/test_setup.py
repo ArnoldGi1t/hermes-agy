@@ -1071,7 +1071,8 @@ class SetupTest(unittest.TestCase):
         self.assertEqual(sub_cmds, [
             ["/usr/bin/systemctl", "--user", "daemon-reload"],
             ["/usr/bin/systemctl", "--user", "reset-failed", system.DISPLAY_UNIT],
-            ["/usr/bin/systemctl", "--user", "enable", "--now", system.DISPLAY_UNIT],
+            ["/usr/bin/systemctl", "--user", "enable", system.DISPLAY_UNIT],
+            ["/usr/bin/systemctl", "--user", "restart", system.DISPLAY_UNIT],
         ])
 
         # Case 2: :99 has stale lock (not answering) -> picks :100
@@ -1129,3 +1130,23 @@ class SetupTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SmallFixesTest(unittest.TestCase):
+    def test_saved_display_dead(self):
+        with mock.patch.dict(os.environ, {"AGY_AT_HOME_DISPLAY": ":123"}, clear=False):
+            os.environ.pop("DISPLAY", None)
+            os.environ.pop("WAYLAND_DISPLAY", None)
+            with mock.patch.object(setup, "_x_display_answers", return_value=False):
+                self.assertTrue(setup._saved_display_dead())
+            with mock.patch.object(setup, "_x_display_answers", return_value=True):
+                self.assertFalse(setup._saved_display_dead())
+        with mock.patch.dict(os.environ, {"AGY_AT_HOME_DISPLAY": ":123", "DISPLAY": ":0"}, clear=False):
+            self.assertFalse(setup._saved_display_dead())
+
+    def test_curl_run_without_curl(self):
+        with mock.patch("shutil.which", return_value=None), mock.patch("subprocess.run") as run, \
+                redirect_stdout(io.StringIO()):
+            r = setup._curl_run(["curl", "-fsSL", "https://example.invalid", "-o", "/dev/null"])
+        self.assertEqual(r.returncode, 127)
+        run.assert_not_called()

@@ -333,7 +333,9 @@ def build_plan(*, keep_config: bool = False) -> UninstallPlan:
     # Check if the bridge browser is running when we would remove the default profile
     cdp_port = user_conf.get("AGY_AT_HOME_CDP_PORT") or os.environ.get("AGY_AT_HOME_CDP_PORT") or "9226"
     cdp_running_port: str | None = None
-    if not keep_config and _path_exists(conf_dir) and _cdp_running(cdp_port):
+    profile_in_conf = (Path(raw_profile).expanduser() if raw_profile else conf_dir / "browser-profile")
+    if (not keep_config and _is_relative_to(profile_in_conf, conf_dir) and _path_exists(profile_in_conf)
+            and _cdp_running(cdp_port)):
         cdp_running_port = cdp_port
 
     # 5. Installed program files (removed last)

@@ -86,7 +86,7 @@ class UninstallTest(unittest.TestCase):
 
     def _populate_standard_install(self):
         self.conf_dir.mkdir(parents=True)
-        (self.conf_dir / "browser-profile").mkdir()
+        (self.conf_dir / "browser-profile").mkdir(exist_ok=True)
         (self.conf_dir / "config").write_text(
             f"AGY_AT_HOME_SERVER_DIR={self.home}/src/agy-at-home/server\n"
         )
@@ -335,7 +335,21 @@ class UninstallTest(unittest.TestCase):
         self.assertEqual(rc2, 0)
         self.assertFalse(self.conf_dir.exists())
         self.assertTrue(custom_prof.exists())
-        self.assertIn("CDP port 9226", out2.getvalue())
+        # The profile kept outside the config folder isn't being removed, so no browser warning
+        self.assertNotIn("CDP port 9226", out2.getvalue())
+
+    def test_cdp_warning_only_when_default_profile_is_removed(self):
+        self._populate_standard_install()
+        (self.conf_dir / "browser-profile").mkdir(exist_ok=True)
+        out = io.StringIO()
+        with (
+            mock.patch("shutil.which", return_value="/usr/bin/fake"),
+            mock.patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0, "", "")),
+            mock.patch.object(uninstall, "_cdp_running", return_value=True),
+            redirect_stdout(out),
+        ):
+            uninstall.print_plan(uninstall.build_plan(keep_config=False))
+        self.assertIn("CDP port 9226", out.getvalue())
 
     def test_never_deletes_inside_git_checkout(self):
         repo = self.home / "my-repo"

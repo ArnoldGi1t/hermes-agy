@@ -461,7 +461,7 @@ def _build_install_actions(ctx: SetupContext, missing: set[str], pm: str) -> tup
             def _run_nodesource() -> int:
                 with tempfile.TemporaryDirectory(prefix="agy-nodesource-") as td:
                     script = Path(td) / "setup_22.x"
-                    dl = subprocess.run(["curl", "-fsSL", "https://deb.nodesource.com/setup_22.x", "-o", str(script)])
+                    dl = _curl_run(["curl", "-fsSL", "https://deb.nodesource.com/setup_22.x", "-o", str(script)])
                     if dl.returncode != 0:
                         return dl.returncode
                     return system.run_sudo(["bash", str(script)], reason="add NodeSource 22.x apt repository")
@@ -493,7 +493,7 @@ def _build_install_actions(ctx: SetupContext, missing: set[str], pm: str) -> tup
             def _run_chrome_deb() -> int:
                 with tempfile.TemporaryDirectory(prefix="agy-chrome-") as td:
                     deb = Path(td) / "google-chrome-stable_current_amd64.deb"
-                    dl = subprocess.run([
+                    dl = _curl_run([
                         "curl", "-fsSL",
                         "https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb",
                         "-o", str(deb),
@@ -574,7 +574,7 @@ def _build_install_actions(ctx: SetupContext, missing: set[str], pm: str) -> tup
         def _run_uv() -> int:
             with tempfile.TemporaryDirectory(prefix="agy-uv-") as td:
                 script = Path(td) / "install.sh"
-                dl = subprocess.run(["curl", "-LsSf", "https://astral.sh/uv/install.sh", "-o", str(script)])
+                dl = _curl_run(["curl", "-LsSf", "https://astral.sh/uv/install.sh", "-o", str(script)])
                 if dl.returncode != 0:
                     return dl.returncode
                 r = subprocess.run(["sh", str(script)])
@@ -822,6 +822,14 @@ def _wait_tailscaled(ts: str, timeout_s: float = 5.0) -> None:
         time.sleep(0.25)
 
 
+def _curl_run(cmd: list[str]) -> subprocess.CompletedProcess:
+    """Run a curl download; exit 127 with a clear message if curl isn't installed."""
+    if not shutil.which(cmd[0]):
+        fail_line(f"{cmd[0]} is not installed; install it (e.g. with your package manager) and run setup again.")
+        return subprocess.CompletedProcess(cmd, 127)
+    return subprocess.run(cmd)
+
+
 def _ensure_sudo_for_streamed(reason: str) -> str:
     """Authenticate sudo with the terminal attached before invoking `run_streamed(['sudo', ...])`."""
     sudo = shutil.which("sudo")
@@ -883,7 +891,7 @@ def _setup_tailscale(ctx: SetupContext, port: int) -> str | None:
                 with tempfile.TemporaryDirectory(prefix="agy-tailscale-") as td:
                     script = Path(td) / "install.sh"
                     print("  Downloading https://tailscale.com/install.sh ...")
-                    dl = subprocess.run(["curl", "-fsSL", "https://tailscale.com/install.sh", "-o", str(script)])
+                    dl = _curl_run(["curl", "-fsSL", "https://tailscale.com/install.sh", "-o", str(script)])
                     if dl.returncode != 0:
                         raise RuntimeError(f"Tailscale download failed (curl exit {dl.returncode})")
                     rc = subprocess.run(["sh", str(script)]).returncode
@@ -947,12 +955,13 @@ def _setup_tailscale(ctx: SetupContext, port: int) -> str | None:
 
     ok_line(f"Tailscale machine: {dns}")
 
-    raw_serve = (
-        system.tailscale_serve_status(use_sudo=True)
-        if use_sudo_for_ts
-        else system.tailscale_serve_status()
-    )
+    if use_sudo_for_ts:
+        _ensure_sudo_for_streamed("read Tailscale's serve status")
+        raw_serve = system.tailscale_serve_status(use_sudo=True)
+    else:
+        raw_serve = system.tailscale_serve_status()
     if not raw_serve.strip() and not use_sudo_for_ts and shutil.which("sudo"):
+        _ensure_sudo_for_streamed("read Tailscale's serve status")
         raw_serve = system.tailscale_serve_status(use_sudo=True)
     if not raw_serve.strip():
         raise RuntimeError(
@@ -1598,7 +1607,9 @@ def _ensure_headless_display(ctx: SetupContext, *, timeout_s: float = 10.0) -> s
     sc = shutil.which("systemctl") or "systemctl"
     subprocess.run([sc, "--user", "daemon-reload"], capture_output=True, text=True, timeout=15)
     subprocess.run([sc, "--user", "reset-failed", system.DISPLAY_UNIT], capture_output=True, text=True, timeout=15)
-    r = subprocess.run([sc, "--user", "enable", "--now", system.DISPLAY_UNIT], capture_output=True, text=True, timeout=15)
+    r = subprocess.run([sc, "--user", "enable", system.DISPLAY_UNIT], capture_output=True, text=True, timeout=15)
+    if r.returncode == 0:   # restart, not start: an already-running unit may have had a different display number
+        r = subprocess.run([sc, "--user", "restart", system.DISPLAY_UNIT], capture_output=True, text=True, timeout=15)
     if r.returncode != 0:
         detail = (r.stderr or r.stdout).strip()
         raise RuntimeError(f"failed to start {system.DISPLAY_UNIT} (exit {r.returncode}): {detail}")
@@ -1612,6 +1623,15 @@ def _ensure_headless_display(ctx: SetupContext, *, timeout_s: float = 10.0) -> s
     os.environ["AGY_AT_HOME_DISPLAY"] = display
     config.set_config_value("AGY_AT_HOME_DISPLAY", display, path=ctx.config_path)
     return display
+
+
+def _saved_display_dead() -> bool:
+    """A saved AGY_AT_HOME_DISPLAY (no real DISPLAY/WAYLAND_DISPLAY) whose X server isn't answering,
+    e.g. after a reboot: start the virtual display again instead of failing to launch the browser."""
+    if os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"):
+        return False
+    m = re.fullmatch(r":(\d+)(?:\.\d+)?", os.environ.get("AGY_AT_HOME_DISPLAY", "").strip())
+    return bool(m) and not _x_display_answers(int(m.group(1)))
 
 
 def check_sign_in(ctx: SetupContext) -> tuple[bool, str]:
@@ -1630,11 +1650,11 @@ def run_sign_in(ctx: SetupContext) -> None:
     connector = ctx.answers.get("connector") or os.environ.get("AGY_AT_HOME_CONNECTOR") or DEFAULT_CONNECTOR
     headless_display = ""
     while True:
-        if _is_headless():
-            warn_line("No display detected (headless machine); starting a virtual display for the bridge browser.")
+        if _is_headless() or _saved_display_dead():
+            warn_line("No display detected (headless machine); using a virtual display for the bridge browser.")
             try:
                 headless_display = _ensure_headless_display(ctx)
-                ok_line(f"Virtual display ready on {headless_display} ({system.DISPLAY_UNIT})")
+                ok_line(f"Virtual display ready on {headless_display}")
                 _print_vnc_hint(headless_display)
             except Exception as e:
                 fail_line(f"Could not start virtual display: {e}")

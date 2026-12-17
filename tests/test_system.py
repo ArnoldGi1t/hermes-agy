@@ -206,7 +206,7 @@ class PortHelpersTest(unittest.TestCase):
              mock.patch("subprocess.run", return_value=mock.Mock(returncode=0, stdout="{}")) as run_mock:
             self.assertEqual(system.tailscale_serve_status(use_sudo=True), "{}")
         run_mock.assert_called_once_with(
-            ["/usr/bin/sudo", "/usr/bin/tailscale", "serve", "status", "--json"],
+            ["/usr/bin/sudo", "-n", "/usr/bin/tailscale", "serve", "status", "--json"],
             capture_output=True, text=True, timeout=10,
         )
 

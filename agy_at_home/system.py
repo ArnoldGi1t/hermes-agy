@@ -300,7 +300,7 @@ def tailscale_serve_status(*, use_sudo: bool = False) -> str:
         sudo = shutil.which("sudo")
         if not sudo:
             return ""
-        cmd = [sudo, *cmd]
+        cmd = [sudo, "-n", *cmd]   # never prompt with output captured; callers authenticate first
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
     except (OSError, subprocess.SubprocessError):
