@@ -52,6 +52,9 @@ AGENT_LOG = CACHE_DIR / "agent.log"
 
 TIMEOUT = os.environ.get("AGY_AT_HOME_TIMEOUT", "3600")
 WINDOW = os.environ.get("AGY_AT_HOME_WINDOW", "0")
+VALID_MODELS = ("deep", "fast", "auto", "code")
+_raw_model = os.environ.get("AGY_AT_HOME_MODEL", "deep").strip().lower()
+DEFAULT_MODEL = _raw_model if _raw_model in VALID_MODELS else "deep"
 CDP_PORT = os.environ.get("AGY_AT_HOME_CDP_PORT", "9226")
 AGENT_BROWSER = shlex.split(os.environ.get("AGY_AT_HOME_AGENT_BROWSER", "agent-browser"))
 
@@ -93,6 +96,31 @@ def append_private(path: Path, text: str) -> None:
         os.write(fd, text.encode())
     finally:
         os.close(fd)
+
+
+def set_config_value(key: str, value: str, path: Path | None = None, update_env: bool = True) -> Path:
+    """Atomically set KEY=VALUE in the user config file, preserving comments and other entries."""
+    target = Path(path).expanduser() if path is not None else CONFIG
+    try:
+        existing = target.read_text()
+    except OSError:
+        existing = ""
+    lines = existing.splitlines()
+    pattern = re.compile(rf"^\s*(?:export\s+)?{re.escape(key)}\s*=")
+    replaced = False
+    new_lines: list[str] = []
+    for line in lines:
+        if not replaced and pattern.match(line):
+            new_lines.append(f"{key}={value}")
+            replaced = True
+        else:
+            new_lines.append(line)
+    if not replaced:
+        new_lines.append(f"{key}={value}")
+    write_private(target, "\n".join(new_lines) + "\n")
+    if update_env:
+        os.environ[key] = value
+    return target
 
 
 def debug(msg: str) -> None:

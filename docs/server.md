@@ -51,7 +51,7 @@ cd server
 ./install.sh https://mcp.example.com ~/projects           # sandboxed to one folder
 ```
 
-`server/install.sh` runs `uv sync`, writes `~/.config/agy-at-home/server.env`, installs and starts `agy-at-home-server.service` (and `agy-at-home-tunnel.service` if `--tunnel` is given), and prints the MCP URL and your passphrase.
+`server/install.sh` runs `uv sync`, writes `~/.config/agy-at-home/server.env` (preserving any existing `PORT` and `STATE_DIR`), installs and starts `agy-at-home-server.service` (and `agy-at-home-tunnel.service` if `--tunnel` or `--ngrok` is given; `--no-tunnel` removes an old tunnel unit), and prints the MCP URL and your passphrase.
 
 Control the service with `agy-at-home server` (or `server/run.sh` when running the server standalone):
 
@@ -77,6 +77,14 @@ PUBLIC_URL=https://mcp.example.com ACCESS=full .venv/bin/python server.py
 
 Any tunnel or proxy that gives you a stable HTTPS URL pointing at `127.0.0.1:8791` works.
 
+**Tailscale Funnel** (recommended — free, permanent URL `https://<machine>.<tailnet>.ts.net`):
+
+```bash
+tailscale funnel --bg 8791
+# if Tailscale asks for operator rights:
+# sudo tailscale set --operator=$USER && tailscale funnel --bg 8791
+```
+
 **Cloudflare named tunnel** (needs a domain on Cloudflare):
 
 ```bash
@@ -98,10 +106,9 @@ The server hides `~/.cloudflared` from the model so tunnel credentials stay out 
 
 Other options:
 
-- **Tailscale Funnel**: `tailscale funnel --bg 8791`
-- **ngrok**: static domain pointing at `8791`
+- **ngrok static domain** (less tested): `ngrok config add-authtoken <token>`, then `./install.sh --server https://<domain> full --ngrok <domain>` (runs `ngrok http --url=<domain> 8791` as `agy-at-home-tunnel.service`)
 - **Reverse proxy**: nginx, Caddy or similar on a server you own
-- **Quick tunnel** (`trycloudflare.com`): works for a one-off test, but gets a new URL on every restart and requires reconnecting the chat app each time.
+- **Quick tunnel** (`trycloudflare.com`): testing only — gets a new URL on every restart and requires reconnecting the chat app each time.
 
 ## Connect a chat app
 

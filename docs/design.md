@@ -75,6 +75,7 @@ to the bridge process). There are no fallbacks to the old names.
 | `AGY_AT_HOME_SERVER_DIR` | the unit's `WorkingDirectory` | `NEON_ACP_FATYPC_DIR` (the `server/` folder) |
 | `AGY_AT_HOME_SERVER_ENV` | the unit's `EnvironmentFile`, else `~/.config/agy-at-home/server.env` | (new) |
 | `AGY_AT_HOME_ACTIVITY` | `<server STATE_DIR>/activity.jsonl` | `NEON_ACP_ACTIVITY` |
+| `AGY_AT_HOME_MODEL` | `deep` | (new; `deep`, `code`, `fast`, or `auto`) |
 | `AGY_AT_HOME_TIMEOUT` | `3600` | `NEON_ACP_TIMEOUT` |
 | `AGY_AT_HOME_WINDOW` | `0` | `NEON_ACP_WINDOW` |
 | `AGY_AT_HOME_ACCOUNT` | browser default | `GEMINI_ACCOUNT` |
