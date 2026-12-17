@@ -1,153 +1,156 @@
-# neon-acp
+# AGY at Home
 
-**Run the Gemini web app as an agent in your coding tool.** neon-acp is a small [Agent Client Protocol](https://agentclientprotocol.com) (ACP) agent that sits in front of [fatypc](https://github.com/Wizhill05/fatypc)'s Gemini bridge. Your ACP client, such as [T3 Code](https://github.com/pingdotgg/t3code), sees "Gemini Neon" as one more provider. You can open a thread with it or hand it a subagent task, and you watch its progress, its tool calls and its answer live in that thread, the same as any other agent.
+**Run the Gemini web app as a coding agent on your machine.** AGY at Home combines four pieces in one repo: an [MCP](https://modelcontextprotocol.io) server (`server/`) that gives the model file and shell tools, a browser bridge (`agy_at_home/bridge.py`) that drives `gemini.google.com` over CDP, an [Agent Client Protocol](https://agentclientprotocol.com) (ACP) agent for editors like [T3 Code](https://github.com/pingdotgg/t3code) and [Zed](https://zed.dev/docs/ai/external-agents), and a terminal CLI (`agy-at-home ask`).
 
-Without it, `ask-gemini` runs in a terminal and its work is invisible to your coding tool until it prints an answer.
+> Not affiliated with or endorsed by Google. "AGY" here is only this project's name.
 
 ## How it works
 
 ```
-ACP client (T3 Code)  ──stdio/JSON-RPC──▶  neon_acp.py  ──runs──▶  ask-gemini -C <thread folder>
-        ▲                                     │                       │ opens Gemini in Chrome,
-        │ progress, tool rows, answer          │ tails                 │ attaches the fatypc connector
-        └──────────────────────────────────────┘                       ▼
-                                   fatypc state/activity.jsonl  ◀──  Gemini's tool calls (fatypc MCP server)
+ agy-at-home ask (terminal) ─┐
+                             ├─▶ runner ──runs──▶ bridge (agy_at_home/bridge.py) ──CDP──▶ browser ──▶ gemini.google.com
+ ACP client ──▶ agy-at-home acp ─┘    ▲                                                                    │ tool calls
+                                      │ tails activity.jsonl                                               ▼
+                                      └────────────── server (server/server.py, MCP) ◀── public https URL ◀─┘
+                                                           │ answers via agy-at-home-inbox (run by the model)
 ```
 
-- Each prompt runs `ask-gemini` once in the session's folder. It opens a new Gemini chat in Chrome, and neon-acp closes that tab when the turn ends (answered, failed or cancelled), so tabs don't pile up.
-- Follow-ups open a new chat too, and the prompt lists the session's earlier question and answer files (`.gemini/questions/qN.md`, `.gemini/answers/qN.md`, up to the last 6). Gemini reads them for context. To keep one chat open for follow-ups instead, set `NEON_ACP_WINDOW` (see [Configuration](#configuration)).
-- `ask-gemini`'s progress lines appear as reasoning. The answer appears as the reply, with the Gemini chat link at the end.
-- With the small [fatypc patch](fatypc-activity-log.patch), the fatypc server logs every tool call, and neon-acp shows them as tool rows: commands, file reads, searches, and edits as diffs. Each call is matched to a session by the paths it touches, so two threads in different folders don't see each other's calls.
-- Session state is saved to disk, so follow-ups still work when the client restarts the agent process between turns (T3 Code does this). The agent supports `session/load`.
-- Cancelling a turn kills `ask-gemini` and closes its tab.
-- Models: `neon` (Deeper analysis, the default), `hydrogen` (Fast) and `auto` (whatever the Gemini UI has selected).
+- Each prompt runs the bridge in the target folder. It opens a new chat in a dedicated browser profile, attaches the **AGY at Home** connector, and closes the tab when the turn ends (answered, failed or cancelled).
+- Follow-ups open a new chat by default and list the session's earlier question and answer files (`.agy-at-home/questions/qN.md` and `.agy-at-home/answers/qN.md`). To keep one chat open for follow-ups instead, set `AGY_AT_HOME_WINDOW` to a number of minutes.
+- The server writes every tool call to `<STATE_DIR>/activity.jsonl`. The runner tails that log and streams file reads, searches, commands and edits to your terminal or ACP client.
+- Session state is saved under `~/.cache/agy-at-home/sessions/`, so follow-ups keep working if an ACP client restarts the agent process between turns.
+- Models: `deep` ("Deeper analysis", the default), `fast` ("Everyday help") and `auto` (the web app's "Auto" mode).
 
-## Requirements
+## Quick start
 
-- A working fatypc setup: the [fatypc](https://github.com/Wizhill05/fatypc) MCP server running and added as a connector in the Gemini web app, plus its [bridge](https://github.com/Wizhill05/fatypc#the-gemini-bridge) (`ask-gemini` and `gemini-inbox` on `PATH`, agent-browser, and a Chrome signed in to Google). Check that `echo "say hi" | ask-gemini -C /tmp --new --window 0` prints an answer before you start.
-- Python 3.10 or newer. neon-acp uses only the standard library.
-- An ACP client that can launch a local agent command. Tested with T3 Code.
+For a fresh machine, follow the [setup guide](docs/setup.md). It covers packages, a public HTTPS URL, the browser profile, Google sign-in and troubleshooting.
 
-## Install
+If you already have a public HTTPS URL pointing at `127.0.0.1:8791` and a signed-in browser profile:
 
 ```bash
-git clone https://github.com/Wizhill05/neon-acp.git
-sudo install -m 755 -o root -g root neon-acp/neon_acp.py /usr/local/bin/neon-acp
+git clone https://github.com/Wizhill05/agy-at-home.git && cd agy-at-home
+./install.sh                              # installs root-owned into /usr/local (uses sudo)
+./install.sh --server https://mcp.yourdomain.com
+agy-at-home doctor                        # checks server, public URL, browser, inbox, clients
+agy-at-home ask "why does the build fail?"
+agy-at-home config t3                     # prints the T3 Code provider entry (or: config zed)
 ```
 
-Install it root-owned, like fatypc's bridge. Your ACP client runs this file outside fatypc's sandbox on every turn, and with fatypc in full mode Gemini can write to most of your home folder. A copy in `~/.local/bin` is a place where Gemini could replace the agent with its own code (fatypc makes `~/.local/bin` read-only since its security fixes, but older versions don't). Without sudo, `install -m 755 neon-acp/neon_acp.py ~/.local/bin/neon-acp` works too; only do that on a machine where you accept the risk.
+`PREFIX=~/.local ./install.sh` installs without sudo into `~/.local/lib/agy-at-home` and `~/.local/bin`. Root-owned is the default because in full mode the model has no sudo and cannot replace files under `/usr/local`.
 
-### Tool rows (recommended)
+Requirements: Linux with systemd, Python 3.10+ for the agent/CLI (standard library only), `uv` (Python 3.12+) and `bubblewrap` for the server, Node.js 18+ for `agent-browser`, a Chromium-based browser, and a Google account with custom connectors in the Gemini web app.
 
-Apply the activity-log patch to your fatypc checkout and restart the server:
+## CLI usage
 
 ```bash
-cd ~/fatypc
-git apply ~/neon-acp/fatypc-activity-log.patch
-./run.sh restart        # or: systemctl --user restart fatypc
+# Ask a question about the current directory
+agy-at-home ask "why does the build fail?"
+
+# Pipe a question on stdin
+git diff | agy-at-home ask "review this diff for bugs"
+
+# Target another folder and use the fast model
+agy-at-home ask -C ~/src/my-app -m fast "find where retries are configured"
+
+# Continue the last `ask` session in this folder
+agy-at-home ask -c "write a test for that case"
+
+# Quiet mode (answer on stdout, hide progress and tool lines on stderr)
+agy-at-home ask -q "list the exported functions in api.py"
 ```
 
-The log is `state/activity.jsonl` in the fatypc folder. The model can't see that folder, the log is created mode 600 (it holds the content of every file Gemini writes and every command it runs), and it rotates at 5 MB. Without the patch, everything except the tool rows still works.
+Flags for `agy-at-home ask`:
 
-If your fatypc checkout isn't at `~/fatypc`, set `NEON_ACP_ACTIVITY` to the log's full path in the agent's environment.
+- `-C DIR`: project folder to work in (default: current directory).
+- `-m deep|fast|auto`: model choice (default: `deep`).
+- `-c`: continue the last `ask` session for that folder.
+- `--chat`: turn off Task mode (Task mode is on by default).
+- `--window MIN`: keep one chat open for `MIN` minutes (default: `0`).
+- `--timeout SEC`: seconds to wait for an answer (default: `3600`).
+- `--account EMAIL`: require a specific Google account in the browser profile.
+- `-q`: hide progress and tool call lines on stderr.
 
-### Register it in T3 Code
+The answer goes to stdout only; progress and one line per tool call (`read`, `$`, `edit`, `ok`/`failed`) go to stderr.
 
-Add a provider instance to `~/.t3/userdata/settings.json`, under `providerInstances`, then restart T3 Code if the provider doesn't appear:
+Exit codes:
 
-```json
-"gemini-neon": {
-  "driver": "acpRegistry",
-  "displayName": "Gemini Neon",
-  "enabled": true,
-  "config": {
-    "source": "local",
-    "commandPath": "/usr/local/bin/neon-acp",
-    "commandArgs": []
-  }
-}
+| Code | Meaning |
+|---|---|
+| `0` | Answered |
+| `1` | Timeout, browser error or account mismatch |
+| `2` | Usage error |
+| `3` | Model had no tools after a retry (usually connector or quota) |
+| `4` | `--inbox-only` found no open session (bridge) |
+| `130` | Interrupted with Ctrl-C (run cancelled and tab closed) |
+
+Other subcommands:
+
+- `agy-at-home acp`: run the ACP agent over stdio (also runs when invoked with no arguments and a non-tty stdin).
+- `agy-at-home doctor [--live]`: check every piece of the setup; `--live` sends a one-word test question end to end.
+- `agy-at-home config [t3|zed|all]`: print client config snippets with your install path filled in.
+- `agy-at-home server status|start|stop|restart|logs|passphrase [NEW]`: control the MCP server service.
+- `agy-at-home bridge [flags]`: run the low-level browser bridge directly.
+
+## Using it from an ACP client
+
+Print the snippet for your editor and add it to its settings:
+
+```bash
+agy-at-home config t3     # ~/.t3/userdata/settings.json under providerInstances
+agy-at-home config zed    # ~/.config/zed/settings.json under agent_servers
 ```
 
-T3 Code probes the agent and lists the three models. Other ACP clients need the same three things: the command path, no arguments, and stdio transport.
-
-## Use
-
-- **New thread:** pick Gemini Neon as the model and type.
-- **From another agent (T3 Code):**
-  ```
-  delegate_task(task: "<brief>", role: "review",
-                target: { providerInstanceId: "gemini-neon", model: "neon" })
-  ```
-- **Follow-up:** send another message to the same thread.
-- **Stop:** interrupt the thread, or `task_cancel` a delegated task.
-
-## Setup prompt for your agent
-
-Paste this into Claude Code, Codex or another coding agent on the machine. It assumes the agent can run shell commands there.
+In T3 Code, pick **AGY at Home** as the provider (`deep`, `fast` or `auto`) in a thread, or delegate to it from another agent:
 
 ```text
-Set up neon-acp so I can use the Gemini web app (Neon model) as an agent inside my ACP client.
-
-Repos:
-- fatypc (MCP server + Gemini bridge): https://github.com/Wizhill05/fatypc
-- neon-acp (ACP agent):                 https://github.com/Wizhill05/neon-acp
-
-Do this in order, and stop and tell me if a step fails or needs something only I can do
-(signing in to Google, adding the connector in the Gemini web app, choosing a public URL):
-
-1. fatypc server. If it isn't installed, follow its README: clone it to ~/fatypc, run
-   ./install.sh with my public https URL (ask me for it), and print the passphrase. If it's
-   already installed, find the checkout and the systemd unit, and confirm /health answers.
-2. Gemini connector. Tell me to add the server's /mcp URL as a custom connector in the Gemini
-   web app and approve it with the passphrase. Wait for me to confirm.
-3. Bridge. Install ask-gemini and gemini-inbox from fatypc's bridge/ (bridge/install.sh) and
-   agent-browser (npm install -g agent-browser). Then test it:
-   echo "Reply with the word ok." | ask-gemini -C /tmp --new --window 0 --timeout 600
-   If Chrome needs a Google sign-in, ask me to do it, then rerun the test.
-4. Activity log. Clone neon-acp, then in the fatypc checkout run
-   git apply <neon-acp>/fatypc-activity-log.patch, restart the fatypc service, and confirm
-   state/activity.jsonl gets a line when a tool runs. If the checkout isn't ~/fatypc, note the
-   log path for step 6.
-5. Agent. Install it root-owned with sudo install -m 755 -o root -g root <neon-acp>/neon_acp.py /usr/local/bin/neon-acp and run
-   the tests: python3 -m unittest discover -s tests (in the neon-acp folder).
-6. Register it with my ACP client. For T3 Code, back up ~/.t3/userdata/settings.json, then add
-   providerInstances."gemini-neon" with driver "acpRegistry", displayName "Gemini Neon",
-   enabled true, and config {source: "local", commandPath: "/usr/local/bin/neon-acp",
-   commandArgs: []}. If the log isn't at ~/fatypc/state/activity.jsonl, wrap the command in a
-   small script that exports NEON_ACP_ACTIVITY and point commandPath at the script. For any
-   other client, find its local ACP agent setting and use the same command.
-7. Smoke test. Open a thread (or delegate a task) on Gemini Neon, model "hydrogen", in a
-   scratch git folder that is NOT inside the fatypc checkout. Ask it to read one file and run
-   one command. Confirm the thread shows progress, tool rows and an answer with a Gemini chat
-   link. Then send a follow-up that refers to the first question and confirm the answer knows
-   it, and that no Gemini tabs are left open in Chrome afterwards.
-
-Report what you installed, every file you changed (with backups), and the smoke-test result.
+delegate_task(task: "<brief>", role: "review",
+              target: { providerInstanceId: "agy-at-home", model: "deep" })
 ```
+
+Send another message to the same thread for a follow-up. Interrupt the thread or cancel the delegated task to stop a run.
 
 ## Configuration
 
-All settings are optional environment variables:
+Settings live in `~/.config/agy-at-home/config` as `KEY=VALUE` lines, or in the environment (the environment wins). Every value is exported to the bridge process, and `~` is expanded in each `:`-separated path segment. See [config.example](config.example).
 
-| Variable | Default | What it sets |
+| Setting | Default | What it sets |
 |---|---|---|
-| `NEON_ACP_ASK` | `ask-gemini` on `PATH` | The `ask-gemini` command |
-| `NEON_ACP_ACTIVITY` | `~/fatypc/state/activity.jsonl` | fatypc's activity log |
-| `NEON_ACP_STATE` | `~/.cache/neon-acp` | Saved sessions and `proxy.log` (every method the client calls) |
-| `NEON_ACP_ACTIVE` | `~/.cache/neon-acp/active` | Markers for runs in progress, used to match tool calls to sessions |
-| `NEON_ACP_TIMEOUT` | `3600` | Seconds `ask-gemini` waits for an answer |
-| `NEON_ACP_WINDOW` | `0` | `0`: one chat per prompt, tab closed after each turn. Above `0`: minutes one chat stays open and takes follow-ups (the tab stays open that long) |
-| `NEON_ACP_CDP_PORT` | `$GEMINI_CDP_PORT` or `9226` | Chrome's debugging port, used to close tabs |
-| `NEON_ACP_BROWSER` | `agent-browser` | Fallback for closing a tab when the chat URL isn't known yet |
+| `AGY_AT_HOME_CONFIG` | `~/.config/agy-at-home/config` | Path to the config file itself |
+| `AGY_AT_HOME_PATH` | | Folders prepended to `PATH` (for clients with a short `PATH`) |
+| `AGY_AT_HOME_CACHE` | `~/.cache/agy-at-home` | Saved sessions, `active/` markers, `cli-last/` and `agent.log` |
+| `AGY_AT_HOME_BRIDGE` | `python3 -I <package>/bridge.py` | Bridge command (split on spaces) |
+| `AGY_AT_HOME_SERVER_UNIT` | `agy-at-home-server` | Server systemd user unit name |
+| `AGY_AT_HOME_SERVER_DIR` | Unit's `WorkingDirectory` | Path to the `server/` folder |
+| `AGY_AT_HOME_SERVER_ENV` | Unit's `EnvironmentFile` or `~/.config/agy-at-home/server.env` | Server environment file |
+| `AGY_AT_HOME_ACTIVITY` | `<server STATE_DIR>/activity.jsonl` | Server activity log |
+| `AGY_AT_HOME_TIMEOUT` | `3600` | Seconds to wait for an answer |
+| `AGY_AT_HOME_WINDOW` | `0` | Minutes to keep one chat open for follow-ups (`0` closes after each turn) |
+| `AGY_AT_HOME_ACCOUNT` | Browser default | Expected Google account email |
+| `AGY_AT_HOME_CONNECTOR` | `AGY at Home` | Connector name in the web app's `@` menu |
+| `AGY_AT_HOME_CDP_PORT` | `9226` | Browser DevTools debugging port |
+| `AGY_AT_HOME_BROWSER` | First of Chrome / Chromium on `PATH` | Browser binary to launch |
+| `AGY_AT_HOME_BROWSER_PROFILE` | `~/.config/agy-at-home/browser-profile` | Dedicated browser profile directory |
+| `AGY_AT_HOME_BROWSER_ARGS` | | Extra browser flags (space-separated) |
+| `AGY_AT_HOME_DISPLAY` | | X display for the browser (for example `:99` on headless servers) |
+| `AGY_AT_HOME_AGENT_BROWSER` | `agent-browser` | `agent-browser` command |
+| `AGY_AT_HOME_STRIP_PROXY` | off | Set to `1` to clear `http(s)_proxy` before launching the browser |
+
+Server settings live separately in `~/.config/agy-at-home/server.env`. See [docs/server.md](docs/server.md).
 
 ## Limits
 
-- **One task per folder.** A new Gemini task in a folder closes the previous chat for that folder, so don't run two Neon threads in the same folder at once.
-- **Edits requested by agents.** T3 Code labels messages sent by another agent as not coming from the user. Gemini then often refuses to change files. Messages you type yourself work normally. For agent-driven edits, run `ask-gemini` directly.
-- **Cancel may not stop Gemini.** Closing the tab usually ends the turn, but a tool call Gemini already started can still finish, so check the folder for late changes.
-- **The fatypc folder is hidden from Gemini.** Threads inside the fatypc checkout won't work.
-- **Tool calls with no path** (for example `date` run in the default folder) can only be matched when a single Neon run is active. While two runs are active, they are hidden.
-- **The activity log records tool arguments,** including up to 4,000 characters of file contents that Gemini writes. It's stored with the fatypc state, which Gemini can't read, but anyone with your user account can.
+- **One task per folder.** Starting a new task in a folder closes any previous chat for that folder. Do not run two tasks in the same folder at once.
+- **Cancel may not stop a tool call already running.** Cancelling kills the bridge and closes the tab, but a tool call the server already started can finish on its own. Check the folder for late changes.
+- **The server folder is hidden from the model.** Threads opened inside `server/` cannot read or edit files there.
+- **Path-less tool calls** (such as `date` with no path argument) are only shown when one run is active. When two runs are active at the same time, path-less calls are hidden.
+- **The activity log records tool arguments,** including up to 4,000 characters of file writes and 2,000 characters of previews. It lives in `STATE_DIR` (mode 600), which the model cannot read, but any process running as your user can.
+- **Edits requested by another agent.** Some ACP clients tag delegated messages as coming from another agent, which can make the model refuse file edits. Prompts you send directly or via `agy-at-home ask` work normally.
+
+## Security
+
+In full mode, the model can read, modify and delete files your user account can access, and run commands with network access (including `localhost`). The server runs commands under `bubblewrap` with `no_new_privs` (no sudo), hides `server/`, `STATE_DIR`, `~/.config/agy-at-home` and `~/.cloudflared`, and mounts startup and `PATH` directories read-only.
+
+Use a VM, a spare machine, a dedicated user account, or sandboxed mode (`./install.sh --server <url> ~/projects`). Read [docs/server.md](docs/server.md#security) before running in full mode.
 
 ## Tests
 
@@ -155,7 +158,13 @@ All settings are optional environment variables:
 python3 -m unittest discover -s tests
 ```
 
-The tests drive the agent over stdio with a fake `ask-gemini`, so they need no browser or network. They cover streaming, tool rows, session resume in a new process, follow-up context, tab closing, follow-up-window mode, matching tool calls in concurrent sessions, error reporting and cancel.
+The unit tests run offline with a fake bridge and cover the ACP protocol, runner, CLI, config, session persistence, concurrent tool attribution, cancel and `doctor`.
+
+To test the MCP server's OAuth flow, tools and sandbox protections against a throwaway instance, see [Tests in docs/server.md](docs/server.md#tests).
+
+## Coming from neon-acp or fatypc?
+
+Every command, setting, folder and systemd unit has a new name. See [docs/migrating.md](docs/migrating.md) for the full mapping table and step-by-step migration instructions.
 
 ## License
 

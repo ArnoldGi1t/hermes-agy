@@ -1,0 +1,66 @@
+# AGY at Home settings: ~/.config/agy-at-home/config
+#
+# KEY=VALUE lines. Everything here is optional; uncomment only what you need, then run
+# `agy-at-home doctor` to check. Variables set in the environment win over this file (set
+# AGY_AT_HOME_CONFIG in the environment to use a different config file path). Values here are
+# exported to the bridge process, and `~` is expanded in each `:`-separated path segment.
+
+# ---- Finding things -------------------------------------------------------------------------
+
+# Folders to put in front of PATH. ACP clients started from a desktop launcher often have a short
+# PATH that cannot find agent-browser or tools in ~/.local/bin.
+#AGY_AT_HOME_PATH=~/.local/bin:~/.npm-global/bin
+
+# The server is found through its systemd user unit (default: agy-at-home-server). Set one of
+# these if you run it under another unit name, or by hand.
+#AGY_AT_HOME_SERVER_UNIT=agy-at-home-server
+#AGY_AT_HOME_SERVER_DIR=~/agy-at-home/server
+#AGY_AT_HOME_SERVER_ENV=~/.config/agy-at-home/server.env
+
+# Path to the server's activity log (default: <server STATE_DIR>/activity.jsonl).
+#AGY_AT_HOME_ACTIVITY=~/.local/state/agy-at-home/activity.jsonl
+
+# Bridge command, split on spaces (default: python3 -I <package>/bridge.py).
+#AGY_AT_HOME_BRIDGE=/usr/local/bin/agy-at-home bridge
+
+# Path to agent-browser if it is not on PATH.
+#AGY_AT_HOME_AGENT_BROWSER=agent-browser
+
+# ---- The browser ----------------------------------------------------------------------------
+
+# Google account to use in the Gemini web app. Set this if the browser profile has more than one.
+#AGY_AT_HOME_ACCOUNT=you@gmail.com
+
+# Connector name in the web app's @ menu (default: AGY at Home).
+#AGY_AT_HOME_CONNECTOR=AGY at Home
+
+# Chromium-based browser binary (Chrome, Chromium, Brave, Edge, Vivaldi). Default: the first of
+# google-chrome, google-chrome-stable, chromium, chromium-browser on PATH.
+#AGY_AT_HOME_BROWSER=/usr/bin/brave-browser
+
+# Browser profile folder. Use a dedicated profile, signed in to Google once.
+#AGY_AT_HOME_BROWSER_PROFILE=~/.config/agy-at-home/browser-profile
+
+# Chrome DevTools Protocol port. If a browser is already listening here, the bridge reuses it.
+#AGY_AT_HOME_CDP_PORT=9226
+
+# X display for the browser on a headless machine or when the ACP client has no DISPLAY set.
+#AGY_AT_HOME_DISPLAY=:99
+
+# Extra browser flags, space-separated.
+#AGY_AT_HOME_BROWSER_ARGS=--window-size=1400,1000
+
+# Set to 1 to remove http(s)_proxy variables before starting the browser.
+#AGY_AT_HOME_STRIP_PROXY=1
+
+# ---- Behaviour ------------------------------------------------------------------------------
+
+# Seconds to wait for an answer (default: 3600).
+#AGY_AT_HOME_TIMEOUT=3600
+
+# 0 = open a new chat per prompt and close the tab when the turn ends (default).
+# N > 0 = keep one chat open for N minutes and queue follow-ups into it.
+#AGY_AT_HOME_WINDOW=0
+
+# Cache folder for saved sessions, active run markers, last CLI session and agent.log.
+#AGY_AT_HOME_CACHE=~/.cache/agy-at-home

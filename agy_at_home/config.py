@@ -1,0 +1,162 @@
+"""Configuration loading, cache paths, and MCP server discovery."""
+
+import os
+import re
+import shlex
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+DOCS = "https://github.com/Wizhill05/agy-at-home/blob/main/docs/setup.md"
+CONFIG = Path(
+    os.environ.get("AGY_AT_HOME_CONFIG")
+    or Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "agy-at-home/config"
+).expanduser()
+
+
+def read_env_file(path: Path) -> dict[str, str]:
+    """KEY=VALUE lines, shell style: '#' comments, optional 'export ', optional quotes, ~ and $VARS."""
+    out: dict[str, str] = {}
+    try:
+        text = Path(path).expanduser().read_text()
+    except OSError:
+        return out
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith("export "):
+            line = line[7:].lstrip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = (x.strip() for x in line.split("=", 1))
+        if len(v) >= 2 and v[0] == v[-1] and v[0] in "'\"":
+            v = v[1:-1]
+        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k):
+            out[k] = os.path.expandvars(":".join(os.path.expanduser(x) for x in v.split(":")))
+    return out
+
+
+# The config file fills in whatever the environment doesn't set, and everything in it (bridge
+# settings too) is exported to child processes, so no wrapper script is needed. AGY_AT_HOME_PATH
+# is put in front of PATH: ACP clients started from a desktop launcher often have a short PATH.
+for _k, _v in read_env_file(CONFIG).items():
+    os.environ.setdefault(_k, _v)
+if os.environ.get("AGY_AT_HOME_PATH"):
+    os.environ["PATH"] = os.environ["AGY_AT_HOME_PATH"] + os.pathsep + os.environ.get("PATH", "")
+
+CACHE_DIR = Path(os.environ.get("AGY_AT_HOME_CACHE") or str(Path.home() / ".cache/agy-at-home")).expanduser()
+SESS_DIR = CACHE_DIR / "sessions"
+ACTIVE_DIR = CACHE_DIR / "active"
+CLI_LAST_DIR = CACHE_DIR / "cli-last"
+AGENT_LOG = CACHE_DIR / "agent.log"
+
+TIMEOUT = os.environ.get("AGY_AT_HOME_TIMEOUT", "3600")
+WINDOW = os.environ.get("AGY_AT_HOME_WINDOW", "0")
+CDP_PORT = os.environ.get("AGY_AT_HOME_CDP_PORT", "9226")
+AGENT_BROWSER = shlex.split(os.environ.get("AGY_AT_HOME_AGENT_BROWSER", "agent-browser"))
+
+_DEFAULT_BRIDGE = [sys.executable, "-I", str(Path(__file__).resolve().parent / "bridge.py")]
+BRIDGE_CMD = (
+    shlex.split(os.environ["AGY_AT_HOME_BRIDGE"])
+    if os.environ.get("AGY_AT_HOME_BRIDGE")
+    else _DEFAULT_BRIDGE
+)
+
+
+def private_dir(path: Path) -> Path:
+    """Create a folder of ours, mode 700. The cache holds files this process (which runs outside the
+    server's sandbox) writes on every turn, so nothing in it may be a symlink planted by the model."""
+    path.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if path.is_symlink() or not path.is_dir():
+        raise OSError(f"{path} is not a plain folder")
+    if path.stat().st_mode & 0o077:
+        os.chmod(path, 0o700)   # folders made by older versions were group/world readable
+    return path
+
+
+def write_private(path: Path, text: str) -> None:
+    """Replace a file atomically. os.replace swaps the name itself, so a symlink there is replaced, not followed."""
+    private_dir(path.parent)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        os.write(fd, text.encode())
+    finally:
+        os.close(fd)
+    os.replace(tmp, path)
+
+
+def append_private(path: Path, text: str) -> None:
+    private_dir(path.parent)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        os.write(fd, text.encode())
+    finally:
+        os.close(fd)
+
+
+def debug(msg: str) -> None:
+    try:
+        append_private(AGENT_LOG, f"{time.strftime('%F %T')} [{os.getpid()}] {msg}\n")
+    except OSError:
+        pass
+
+
+def server_install() -> dict:
+    """Locate the MCP server through its systemd user unit: folder, env file, settings.
+
+    AGY_AT_HOME_SERVER_UNIT names the unit (default agy-at-home-server);
+    AGY_AT_HOME_SERVER_DIR and AGY_AT_HOME_SERVER_ENV override the folder and env file.
+    """
+    unit = os.environ.get("AGY_AT_HOME_SERVER_UNIT", "agy-at-home-server")
+    info: dict = {"unit": unit, "unit_found": False, "dir": None, "env_file": None}
+    try:
+        r = subprocess.run(
+            ["systemctl", "--user", "show", unit, "-p", "LoadState",
+             "-p", "WorkingDirectory", "-p", "EnvironmentFiles"],
+            capture_output=True, text=True, timeout=5,
+        )
+        props = dict(line.split("=", 1) for line in r.stdout.splitlines() if "=" in line)
+        if props.get("LoadState") == "loaded":
+            info["unit_found"] = True
+            info["dir"] = props.get("WorkingDirectory") or None
+            if props.get("EnvironmentFiles"):
+                info["env_file"] = props["EnvironmentFiles"].split()[0].lstrip("-")
+    except (OSError, subprocess.SubprocessError):
+        pass
+    if os.environ.get("AGY_AT_HOME_SERVER_DIR"):
+        info["dir"] = os.path.expanduser(os.environ["AGY_AT_HOME_SERVER_DIR"])
+    if os.environ.get("AGY_AT_HOME_SERVER_ENV"):
+        info["env_file"] = os.path.expanduser(os.environ["AGY_AT_HOME_SERVER_ENV"])
+    conf = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    info["env_file"] = info["env_file"] or str(conf / "agy-at-home/server.env")
+    info["env"] = read_env_file(Path(info["env_file"]))
+    return info
+
+
+def server_state_dir(info: dict | None = None) -> Path:
+    """Server STATE_DIR from server.env, defaulting to ~/.local/state/agy-at-home."""
+    if info is None:
+        info = server_install()
+    raw = info["env"].get("STATE_DIR")
+    if raw:
+        p = Path(raw).expanduser()
+        if p.is_absolute() or not info.get("dir"):
+            return p
+        return Path(info["dir"]) / p
+    state_home = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
+    return state_home / "agy-at-home"
+
+
+_activity: Path | None = None
+
+
+def activity_path() -> Path:
+    """Server activity log: $AGY_AT_HOME_ACTIVITY, else <server STATE_DIR>/activity.jsonl."""
+    global _activity
+    if _activity is None:
+        if os.environ.get("AGY_AT_HOME_ACTIVITY"):
+            _activity = Path(os.path.expanduser(os.environ["AGY_AT_HOME_ACTIVITY"]))
+        else:
+            _activity = server_state_dir() / "activity.jsonl"
+    return _activity
