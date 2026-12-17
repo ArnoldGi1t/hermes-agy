@@ -43,6 +43,7 @@ class UninstallPlan:
     repo_dir: Path | None
     current_user: str
     skipped_dirs: list[tuple[str, str]] = dataclasses.field(default_factory=list)
+    skill_file: Path | None = None
 
     @property
     def has_removals(self) -> bool:
@@ -54,6 +55,7 @@ class UninstallPlan:
             or self.user_dirs_remove
             or self.install_paths_plain
             or self.install_paths_sudo
+            or self.skill_file
         )
 
 
@@ -216,6 +218,22 @@ def _is_relative_to(path: Path, base: Path) -> bool:
         return False
 
 
+SKILL_MARK = "agy-at-home skill: installed by"
+
+
+def _skill_file() -> Path | None:
+    """~/.agents/skills/agy-at-home/SKILL.md, only if install.sh wrote it (marker line, no symlink)."""
+    skills_dir = Path(os.environ.get("AGY_AT_HOME_SKILLS_DIR") or (Path.home() / ".agents" / "skills"))
+    folder = skills_dir / "agy-at-home"
+    f = folder / "SKILL.md"
+    if folder.is_symlink() or f.is_symlink() or not f.is_file():
+        return None
+    try:
+        return f if SKILL_MARK in f.read_text(errors="replace") else None
+    except OSError:
+        return None
+
+
 def build_plan(*, keep_config: bool = False) -> UninstallPlan:
     conf_dir = _config_dir()
     setup_file = conf_dir / "setup.json"
@@ -376,6 +394,7 @@ def build_plan(*, keep_config: bool = False) -> UninstallPlan:
         repo_dir=repo_dir,
         current_user=system.current_user(),
         skipped_dirs=skipped_dirs,
+        skill_file=_skill_file(),
     )
 
 
@@ -393,6 +412,8 @@ def print_plan(plan: UninstallPlan) -> None:
             print(f"  - Remove Cloudflare tunnel config: {plan.cloudflared_config}")
         for d in plan.user_dirs_remove:
             print(f"  - Remove folder: {d}")
+        if plan.skill_file:
+            print(f"  - Remove agent skill: {plan.skill_file}")
         for p in plan.install_paths_plain:
             print(f"  - Remove installed file: {p}")
         if plan.install_paths_sudo:
@@ -471,6 +492,18 @@ def execute_plan(plan: UninstallPlan) -> int:
             _remove_path(d)
         except OSError as e:
             print(f"warning: could not remove {d}: {e}", file=sys.stderr)
+            errors += 1
+
+    # 4b. Agent skill (only ours; the folder goes too if nothing else is in it)
+    if plan.skill_file:
+        try:
+            plan.skill_file.unlink(missing_ok=True)
+            try:
+                plan.skill_file.parent.rmdir()
+            except OSError:
+                pass
+        except OSError as e:
+            print(f"warning: could not remove {plan.skill_file}: {e}", file=sys.stderr)
             errors += 1
 
     # 5. Installed program files last

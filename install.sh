@@ -7,6 +7,8 @@
 #   ./install.sh --yes    (or AGY_AT_HOME_YES=1 ./install.sh)
 #       Non-interactive install: skips "Run setup now? [Y/n]" and does not start interactive setup.
 #       With no TTY and no passwordless sudo, prints one command for the user and exits 10.
+#   AGY_AT_HOME_NO_SKILL=1 ./install.sh
+#       Don't install the agent skill in ~/.agents/skills/agy-at-home (installed by default).
 #   PREFIX=~/.local ./install.sh
 #       Installs into ~/.local/lib/agy-at-home and ~/.local/bin without sudo.
 #   ./install.sh --server <public-url> [full|<folder>] [--tunnel <cloudflared.yml>]
@@ -18,7 +20,7 @@ cd "$(dirname "$0")"
 REPO_DIR="$(pwd)"
 
 usage() {
-  sed -n '2,15p' "./$(basename "$0")" | sed 's/^# \{0,1\}//'
+  sed -n '2,17p' "./$(basename "$0")" | sed 's/^# \{0,1\}//'
 }
 
 RUN_SERVER=0
@@ -178,6 +180,24 @@ if [ -d "$SERVER_DIR" ] && ! grep -Eq '^[[:space:]]*(export[[:space:]]+)?AGY_AT_
   chmod 600 "$CONF_TMP"
   mv -f "$CONF_TMP" "$CONF_DIR/config"
   CONF_TMP=""
+fi
+
+# Agent skill: ~/.agents/skills/agy-at-home/SKILL.md tells coding agents (opencode, Codex, ...)
+# how to use and set up agy-at-home. Written as the user; a file we didn't write is left alone.
+SKILL_SRC="$REPO_DIR/skills/agy-at-home/SKILL.md"
+SKILLS_DIR="${AGY_AT_HOME_SKILLS_DIR:-$HOME/.agents/skills}"
+SKILL_DST="$SKILLS_DIR/agy-at-home/SKILL.md"
+SKILL_MARK="agy-at-home skill: installed by"
+if [ -f "$SKILL_SRC" ] && [ "${AGY_AT_HOME_NO_SKILL:-}" != "1" ]; then
+  if [ -L "$SKILLS_DIR/agy-at-home" ] || [ -L "$SKILL_DST" ]; then
+    echo "note: $SKILL_DST is a symlink; left it alone."
+  elif [ -e "$SKILL_DST" ] && ! grep -q "$SKILL_MARK" "$SKILL_DST" 2>/dev/null; then
+    echo "note: $SKILL_DST was not written by AGY at Home; left it alone."
+  elif mkdir -p "$SKILLS_DIR/agy-at-home" && install -m 644 "$SKILL_SRC" "$SKILL_DST"; then
+    echo "installed agent skill in $SKILL_DST"
+  else
+    echo "note: could not install the agent skill in $SKILL_DST"
+  fi
 fi
 
 if [ "$RUN_SERVER" -eq 1 ]; then
