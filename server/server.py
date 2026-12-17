@@ -1,4 +1,4 @@
-"""fatypc: full access to your PC over MCP, for web chat apps (Gemini, ChatGPT, Claude.ai, ...).
+"""AGY at Home server: full access to your PC over MCP, for web chat apps (Gemini, ChatGPT, Claude.ai, ...).
 
 ACCESS=full: whole filesystem, unsandboxed shell with network, background processes via systemd-run.
 Otherwise (sandboxed folder mode):
@@ -21,6 +21,7 @@ import shutil
 import signal
 import stat
 import subprocess
+import threading
 import time
 import urllib.parse
 from pathlib import Path
@@ -50,7 +51,8 @@ HOME = os.path.expanduser("~")
 ROOT = "/" if FULL else os.path.realpath(os.environ.get("WORKSPACE", str(HERE.parent / "workspace")))
 PUBLIC_URL = os.environ["PUBLIC_URL"].rstrip("/")
 PORT = int(os.environ.get("PORT", "8791"))
-STATE_DIR = Path(os.environ.get("STATE_DIR", str(HERE / "state")))
+STATE_HOME = os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".local", "state")
+STATE_DIR = Path(os.environ.get("STATE_DIR") or os.path.join(STATE_HOME, "agy-at-home")).expanduser()
 ALLOW_NETWORK = FULL or os.environ.get("ALLOW_NETWORK") == "1"
 SANDBOX_PATH = "/workspace"  # where the model sees the folder
 SCOPE = "workspace"
@@ -59,7 +61,8 @@ REFRESH_TTL = 30 * 24 * 3600
 MAX_OUTPUT = 30_000
 SKIP_DIRS = {".git", "node_modules", ".venv", "__pycache__", ".next", "dist", "build"}
 
-STATE_DIR.mkdir(parents=True, exist_ok=True)
+STATE_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+STATE_DIR.chmod(0o700)
 SANDBOX_HOME = STATE_DIR / "sandbox-home"
 SANDBOX_HOME.mkdir(exist_ok=True)
 os.makedirs(ROOT, exist_ok=True)
@@ -79,12 +82,12 @@ def _under(path: str, roots: list[str]) -> bool:
 
 UID = os.getuid()
 CONFIG_HOME = os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config")
-# STATE_DIR (passphrase, tokens) and ~/.config/fatypc (the service's env file, which sets PATH and
-# these protections, and the bridge's Chrome profile with its Google session) can live outside HERE.
-HIDDEN = [str(HERE), str(STATE_DIR), os.path.join(CONFIG_HOME, "fatypc"), os.path.join(HOME, ".cloudflared"),
+# STATE_DIR (passphrase, tokens, activity log) and ~/.config/agy-at-home (agent config, server settings
+# and the browser profile with its Google cookies) can live outside HERE.
+HIDDEN = [str(HERE), str(STATE_DIR), os.path.join(CONFIG_HOME, "agy-at-home"), os.path.join(HOME, ".cloudflared"),
           f"/run/user/{UID}", "/run/docker.sock", "/var/lib/lxd/unix.socket", "/var/snap/lxd/common/lxd/unix.socket"]
 # Extra protected paths, colon-separated (for example your tunnel credentials or a password store).
-HIDDEN += [os.path.expanduser(p) for p in os.environ.get("FATYPC_HIDDEN", "").split(":") if p]
+HIDDEN += [os.path.expanduser(p) for p in os.environ.get("AGY_AT_HOME_HIDDEN", "").split(":") if p]
 # Places whose contents later run outside the sandbox: login and shell startup files, the session's
 # autostart and environment, git's global config (hooks, aliases, pager), and folders on PATH.
 READONLY = [os.path.join(HOME, p) for p in (
@@ -96,9 +99,9 @@ READONLY = [os.path.join(HOME, p) for p in (
 # Folders on the service's PATH inside home (~/.local/bin, ~/.cargo/bin, ...): a program planted there
 # runs unsandboxed the next time you or your coding agent runs a command by that name.
 READONLY += [d for d in os.environ.get("PATH", "").split(":") if d and _under(os.path.realpath(d), [HOME])]
-READONLY += [os.path.expanduser(p) for p in os.environ.get("FATYPC_READONLY", "").split(":") if p]
+READONLY += [os.path.expanduser(p) for p in os.environ.get("AGY_AT_HOME_READONLY", "").split(":") if p]
 # Default read-only paths you choose to give back (e.g. ~/.cargo/bin for `cargo install`), colon-separated.
-WRITABLE = [os.path.realpath(os.path.expanduser(p)) for p in os.environ.get("FATYPC_WRITABLE", "").split(":") if p]
+WRITABLE = [os.path.realpath(os.path.expanduser(p)) for p in os.environ.get("AGY_AT_HOME_WRITABLE", "").split(":") if p]
 READONLY = [p for p in READONLY if os.path.realpath(p) not in WRITABLE]
 NO_FILE_TOOLS = ["/proc", "/sys", "/dev"]  # pseudo-filesystems (e.g. /proc/self/mem) are off limits
 HIDDEN = [os.path.realpath(p) for p in HIDDEN]
@@ -141,7 +144,7 @@ def system_binary(name: str) -> str:
         if all(os.stat(p).st_uid == 0 and not os.stat(p).st_mode & 0o022
                for p in (real, *map(str, Path(real).parents))):
             return real
-    raise SystemExit(f"fatypc: no root-owned '{name}' found in {SYSTEM_PATH}")
+    raise SystemExit(f"agy-at-home-server: no root-owned '{name}' found in {SYSTEM_PATH}")
 
 
 BWRAP = system_binary("bwrap")
@@ -261,7 +264,7 @@ class Provider:
 provider = Provider(STATE_DIR / "oauth.json")
 
 mcp = MCPServer(
-    name="fatypc",
+    name="agy-at-home",
     instructions=(
         f"You have full access to this Linux machine as user {os.environ.get('USER', 'the owner')}. "
         f"Relative paths resolve against the home folder {HOME}. run_command runs bash with "
@@ -296,11 +299,11 @@ SCOPE_NOTE = (
 )
 
 LOGIN_PAGE = """<!doctype html><meta name=viewport content="width=device-width,initial-scale=1">
-<title>Authorize fatypc</title>
+<title>Authorize AGY at Home</title>
 <style>body{{font:16px system-ui;background:#111;color:#eee;max-width:28rem;margin:4rem auto;padding:0 1rem}}
 input,button{{font:inherit;padding:.6rem;width:100%;box-sizing:border-box;margin:.4rem 0;border-radius:6px;border:1px solid #444;background:#1b1b1b;color:#eee}}
 button{{background:#eee;color:#111;cursor:pointer}}.err{{color:#f77}}</style>
-<h2>Authorize fatypc</h2>
+<h2>Authorize AGY at Home</h2>
 <p>{scope}</p>
 <p>Client <b>{client}</b> asked for this, and the access is sent to <b>{host}</b>.
 Only continue if you just added or reconnected this server in your chat app yourself.</p>
@@ -474,9 +477,8 @@ def safe(fn):
     return wrapper
 
 
-# Activity log: one JSON line per tool call start/end, tailed by neon-acp (https://github.com/Wizhill05/neon-acp)
-# to show the model's tool calls live in an ACP client. Lives in STATE_DIR, which the model can't see.
-import threading  # noqa: E402 (here so this patch applies whatever the imports above are)
+# Activity log: one JSON line per tool call start/end, read by the agy-at-home runner
+# to show the model's tool calls live. Lives in STATE_DIR, which the model can't see.
 
 ACTIVITY_LOG = STATE_DIR / "activity.jsonl"
 ACTIVITY_MAX = 5 * 1024 * 1024
@@ -681,14 +683,14 @@ if FULL:
     def _unit(name: str) -> str:
         if not re.fullmatch(r"[A-Za-z0-9_.-]{1,60}", name):
             raise ValueError("name may only contain letters, digits, '_', '.', '-'")
-        return f"mcp-bg-{name}"
+        return f"agy-at-home-bg-{name}"
 
     @mcp.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=True, open_world_hint=True))
     @safe
     def start_background(name: str, command: str, cwd: str = ".") -> str:
         """Start a long-running process (dev server, tunnel, watcher) that keeps running after this call.
-        It runs as systemd user unit mcp-bg-<name>. Starting an existing name replaces it.
-        Read output with: journalctl --user -u mcp-bg-<name> -n 50 --no-pager"""
+        It runs as systemd user unit agy-at-home-bg-<name>. Starting an existing name replaces it.
+        Read output with: journalctl --user -u agy-at-home-bg-<name> -n 50 --no-pager"""
         unit = _unit(name)
         subprocess.run([SYSTEMCTL, "--user", "stop", unit], capture_output=True)
         subprocess.run([SYSTEMCTL, "--user", "reset-failed", unit], capture_output=True)

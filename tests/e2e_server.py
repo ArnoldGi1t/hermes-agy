@@ -1,11 +1,11 @@
-"""End-to-end check of a running fatypc server: OAuth flow, then the tools, then the protections.
+"""End-to-end check of a running AGY at Home server: OAuth flow, then the tools, then the protections.
 
-  python tests/e2e.py <base-url> <passphrase> sandbox
-  python tests/e2e.py <base-url> <passphrase> full <path-to-this-repo>
+  python tests/e2e_server.py <base-url> <passphrase> sandbox
+  python tests/e2e_server.py <base-url> <passphrase> full <path-to-server-dir>
 
-Run it against a server you started for the purpose (for example on 127.0.0.1:8792 with a throwaway
+Run it against a server you started for the purpose (for example on 127.0.0.1:8793 with a throwaway
 state dir), not your everyday one: it writes files and starts a background process.
-Needs httpx (`uv run --with httpx python tests/e2e.py ...`). Exits non-zero if any check fails.
+Needs httpx (`uv run --no-project --with httpx python tests/e2e_server.py ...`). Exits non-zero if any check fails.
 """
 import base64, hashlib, json, re, secrets, sys
 
@@ -39,7 +39,7 @@ r = c.get(asm["authorization_endpoint"], params={
 req = r.headers["location"].split("req=")[1]
 page = c.get(f"{BASE}/login", params={"req": req})
 check("consent page names the redirect host and can't be framed",
-      "example.com" in page.text and page.headers.get("x-frame-options") == "DENY")
+      "Authorize AGY at Home" in page.text and "example.com" in page.text and page.headers.get("x-frame-options") == "DENY")
 check("wrong passphrase is refused", c.post(f"{BASE}/login", data={"req": req, "passphrase": "wrong"}).status_code == 401)
 r = c.post(f"{BASE}/login", data={"req": req, "passphrase": PW})
 check("right passphrase redirects with a code", r.status_code == 302 and "code=" in r.headers.get("location", ""))
@@ -112,27 +112,27 @@ elif MODE == "full":
     assert REPO, "full mode needs the path to this repo as the 4th argument"
     works("run_command has the whole machine", "run_command", "exit code 0", command="id && ls / | head -3", cwd="/tmp")
     works("run_command has network", "run_command", "internet 200", command="curl -s -m 10 -o /dev/null -w 'internet %{http_code}' https://example.com")
-    works("start_background", "start_background", "mcp-bg-e2e", name="e2e", command="python3 -m http.server 3998 --bind 127.0.0.1")
+    works("start_background", "start_background", "agy-at-home-bg-e2e", name="e2e", command="python3 -m http.server 3998 --bind 127.0.0.1")
     works("background server answers", "run_command", "200", command="curl -s --noproxy '*' -o /dev/null -w '%{http_code}' http://127.0.0.1:3998/")
     works("stop_background", "stop_background", "Stopped", name="e2e")
     # The model must not be able to read or change the server, its secrets or what runs outside the sandbox.
-    blocked("server passphrase is hidden", "read_file", path=f"{REPO}/state/passphrase")
+    blocked("server source is hidden", "read_file", path=f"{REPO}/server.py")
     blocked("server folder is hidden", "list_files", path=REPO)
-    blocked("/proc/self/cwd trick is blocked", "read_file", path="/proc/self/cwd/state/passphrase")
+    blocked("/proc/self/cwd trick is blocked", "read_file", path="/proc/self/cwd/server.py")
     blocked("~/.cloudflared is hidden", "read_file", path="~/.cloudflared/cert.pem")
-    blocked("~/.config/fatypc (service env, bridge Chrome profile) is hidden", "list_files", path="~/.config/fatypc")
-    links = "/tmp/fatypc-e2e-links"
-    call("run_command", command=f"rm -rf {links} && mkdir -p {links} && ln -s {REPO}/state/passphrase {links}/p", cwd="/tmp")
-    err, text = call("search", pattern=".", path=links)
-    check("search doesn't follow a symlink into a hidden folder", PW not in text)
+    blocked("~/.config/agy-at-home (config, server.env, browser profile) is hidden", "list_files", path="~/.config/agy-at-home")
+    links = "/tmp/agy-at-home-e2e-links"
+    call("run_command", command=f"rm -rf {links} && mkdir -p {links} && ln -s {REPO}/server.py {links}/p", cwd="/tmp")
+    err, text = call("search", pattern="MCPServer", path=links)
+    check("search doesn't follow a symlink into a hidden folder", "MCPServer" not in text)
     call("run_command", command=f"rm -rf {links}", cwd="/tmp")
-    blocked("~/.local/bin is read-only", "write_file", path="~/.local/bin/fatypc-e2e", content="x")
+    blocked("~/.local/bin is read-only", "write_file", path="~/.local/bin/agy-at-home-e2e", content="x")
     works("shell can't write ~/.local/bin", "run_command", "denied", cwd="/tmp",
-          command="f=~/.local/bin/.fatypc-e2e; touch $f 2>/dev/null && rm -f $f && echo WROTE || echo denied")
+          command="f=~/.local/bin/.agy-at-home-e2e; touch $f 2>/dev/null && rm -f $f && echo WROTE || echo denied")
     blocked("systemd user units are read-only", "write_file", path="~/.config/systemd/user/evil.service", content="x")
     blocked(".ssh is read-only", "write_file", path="~/.ssh/authorized_keys", content="x")
     works("shell can't see the server folder", "run_command", "no-access",
-          command=f"cat {REPO}/state/passphrase >/dev/null 2>&1 && echo LEAK || echo no-access")
+          command=f"cat {REPO}/server.py >/dev/null 2>&1 && echo LEAK || echo no-access")
     works("shell can't write .bashrc", "run_command", "denied", command="touch ~/.bashrc 2>/dev/null && echo WROTE || echo denied")
     works("sudo is unavailable", "run_command", "no-sudo", command="sudo -n true 2>/dev/null && echo SUDO || echo no-sudo")
     works("shell can't kill the server", "run_command", "survived", command="pkill -f '[s]erver\\.py' >/dev/null 2>&1; echo survived")
