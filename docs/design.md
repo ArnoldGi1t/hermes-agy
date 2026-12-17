@@ -55,6 +55,7 @@ bridge reads or clicks ("Deeper analysis", "Everyday help", "Auto", "Enter a pro
 | `~/.cache/neon-acp/` (`sessions/`, `active/`, `proxy.log`) | `~/.cache/agy-at-home/` (`sessions/`, `active/`, `agent.log`) |
 | units `fatypc.service`, `fatypc-tunnel.service` | `agy-at-home-server.service`, `agy-at-home-tunnel.service` |
 | background units `mcp-bg-<name>` | `agy-at-home-bg-<name>` |
+| optional virtual display unit (setup guide) | `agy-at-home-display.service` |
 | MCP server name `fatypc`, login page "Authorize fatypc" | `agy-at-home`, "Authorize AGY at Home" |
 | T3 provider instance `gemini-neon` (suggested) | `agy-at-home` |
 
