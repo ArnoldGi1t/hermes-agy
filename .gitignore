@@ -1,2 +1,5 @@
-__pycache__/
 *.pyc
+.gemini/
+.venv/
+__pycache__/
+state/
