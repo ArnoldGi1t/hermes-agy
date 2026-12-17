@@ -120,10 +120,16 @@ def run_sudo(
     return r.returncode
 
 
-def run_streamed(cmd: list[str], *, env: dict[str, str] | None = None) -> tuple[int, str]:
+def run_streamed(
+    cmd: list[str],
+    *,
+    env: dict[str, str] | None = None,
+    redact: Callable[[str], str] | None = None,
+) -> tuple[int, str]:
     """Run cmd, echoing every output line (stdout+stderr) to our stdout as it arrives, and return
     (exit code, all output). Used for `tailscale up` / `tailscale funnel`, which may print a URL the
-    user must open and then wait."""
+    user must open and then wait. `redact`, if given, rewrites each line before it is echoed and
+    stored (used to keep secrets out of agent-mode output)."""
     proc = subprocess.Popen(
         cmd,
         stdout=subprocess.PIPE,
@@ -136,6 +142,8 @@ def run_streamed(cmd: list[str], *, env: dict[str, str] | None = None) -> tuple[
     assert proc.stdout is not None
     try:
         for line in proc.stdout:
+            if redact is not None:
+                line = redact(line)
             chunks.append(line)
             sys.stdout.write(line)
             sys.stdout.flush()

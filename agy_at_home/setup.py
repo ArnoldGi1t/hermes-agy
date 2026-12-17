@@ -11,6 +11,7 @@ import platform
 import re
 import shlex
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -32,6 +33,8 @@ TAILSCALE_UP_TIMEOUT = 30.0
 TAILSCALE_UP_POLL = 1.0
 AGENT_WAIT_TIMEOUT = 10.0
 AGENT_HEALTH_TIMEOUT = 60.0
+AGENT_RETRY_HEALTH_TIMEOUT = 20.0   # second public check after bringing Tailscale back up
+AGENT_LIVE_TEST_TIMEOUT = 100
 
 EXIT_OK = 0
 EXIT_USAGE = 2
@@ -229,6 +232,20 @@ class SetupContext:
         if self.agent:
             raise RuntimeError("cannot wait for interactive input in agent mode")
         self.input_fn(prompt)
+
+
+def _agent_redactor() -> Callable[[str], str]:
+    """Line filter for agent mode: drops any line that shows the server passphrase, even when an
+    older server/install.sh that ignores AGY_AT_HOME_AGENT prints it."""
+    def redact(line: str) -> str:
+        try:
+            secret = (config.server_state_dir() / "passphrase").read_text().strip()
+        except (OSError, ValueError):
+            secret = ""
+        if line.lstrip().lower().startswith("passphrase") or (secret and secret in line):
+            return "Passphrase: hidden (run 'agy-at-home server passphrase' in your own terminal to see it)\n"
+        return line
+    return redact
 
 
 def _run_sudo(
@@ -576,10 +593,10 @@ def _build_install_actions(ctx: SetupContext, missing: set[str], pm: str) -> tup
                 uses_sudo=True,
                 run=_run_chrome_deb,
                 shell_cmd=(
+                    'd=$(mktemp -d) && chmod 755 "$d" && '
                     "curl -fsSL https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb "
-                    "-o /tmp/google-chrome-stable_current_amd64.deb && "
-                    "sudo apt-get install -y /tmp/google-chrome-stable_current_amd64.deb && "
-                    "rm -f /tmp/google-chrome-stable_current_amd64.deb"
+                    '-o "$d/chrome.deb" && chmod 644 "$d/chrome.deb" && '
+                    'sudo apt-get install -y "$d/chrome.deb" && rm -rf "$d"'
                 ),
             ))
 
@@ -908,12 +925,63 @@ def _poll_tailscale_running(
         time.sleep(min(p_int, max(0.01, deadline - time.monotonic())))
 
 
-def _start_detached_logged(cmd: list[str], log_path: Path) -> subprocess.Popen:
-    """Start `cmd` detached in a new session, writing stdout+stderr to `log_path`."""
+class _Detached:
+    """A detached `tailscale` command started by an earlier or this agent-mode run.
+
+    Agent mode exits while `tailscale up` / `tailscale funnel` waits for the user, and the agent
+    reruns setup later. A rerun must not start a second command (that would replace the login or
+    approval link the user is already using), so the pid is kept next to the log and reused."""
+
+    def __init__(self, pid: int, log_path: Path, proc: subprocess.Popen | None = None) -> None:
+        self.pid = pid
+        self.log_path = log_path
+        self.proc = proc
+        self.reused = proc is None
+
+    def poll(self) -> int | None:
+        """Exit code, or None while running. A reused process's exit code is unknown: 0 then,
+        since callers check Tailscale's own state afterwards anyway."""
+        if self.proc is not None:
+            return self.proc.poll()
+        return None if _detached_alive(self.pid) else 0
+
+    def stop(self) -> None:
+        try:
+            if self.proc is not None:
+                self.proc.terminate()
+            elif _detached_alive(self.pid):
+                os.kill(self.pid, signal.SIGTERM)
+        except OSError:
+            pass
+        try:
+            self.log_path.with_suffix(".pid").unlink()
+        except OSError:
+            pass
+
+
+def _detached_alive(pid: int) -> bool:
+    """True if pid is a live tailscale process (not a reused pid of something else)."""
+    try:
+        cmdline = Path(f"/proc/{pid}/cmdline").read_bytes()
+    except OSError:
+        return False
+    return b"tailscale" in cmdline
+
+
+def _start_detached_logged(cmd: list[str], log_path: Path) -> _Detached:
+    """Start `cmd` detached in a new session, writing stdout+stderr to `log_path`, or reuse the
+    one an earlier run started if it is still running (its log is kept)."""
+    pid_path = log_path.with_suffix(".pid")
+    try:
+        old_pid = int(pid_path.read_text().strip())
+    except (OSError, ValueError):
+        old_pid = 0
+    if old_pid and _detached_alive(old_pid):
+        return _Detached(old_pid, log_path)
     log_path.parent.mkdir(parents=True, exist_ok=True)
     log_file = open(log_path, "w", encoding="utf-8")
     try:
-        return subprocess.Popen(
+        proc = subprocess.Popen(
             cmd,
             stdin=subprocess.DEVNULL,
             stdout=log_file,
@@ -922,6 +990,11 @@ def _start_detached_logged(cmd: list[str], log_path: Path) -> subprocess.Popen:
         )
     finally:
         log_file.close()
+    try:
+        config.write_private(pid_path, f"{proc.pid}\n")
+    except OSError:
+        pass
+    return _Detached(proc.pid, log_path, proc)
 
 
 def _extract_tailscale_url(text: str) -> str:
@@ -999,12 +1072,14 @@ def ensure_tailscale_running(
             except OSError:
                 log_text = ""
             if "access denied" in log_text.lower():
+                proc.stop()
                 raise _AgentPause(
                     EXIT_NEEDS_SUDO,
                     "set Tailscale operator",
                     sudo_cmd=f"sudo tailscale set --operator={shlex.quote(me)}",
                 )
             if "requires mentioning all non-default flags" in log_text.lower():
+                proc.stop()
                 raise RuntimeError(
                     "tailscale up requires your existing non-default flags. "
                     "Run the `tailscale up` command with your flags, then rerun setup."
@@ -1024,6 +1099,7 @@ def ensure_tailscale_running(
             time.sleep(min(step_poll, max(0.01, deadline - time.monotonic())))
         if backend == "Running":
             return backend, dns
+        proc.stop()
         raise _AgentPause(
             EXIT_NEEDS_HUMAN,
             "sign in to Tailscale",
@@ -1185,9 +1261,19 @@ def _setup_tailscale(ctx: SetupContext, port: int) -> str | None:
             if not system.can_sudo_noninteractive():
                 cmds: list[str] = []
                 if not ts:
-                    if _detect_pkg_manager() == "pacman":
+                    pm = _detect_pkg_manager()
+                    if pm == "pacman":
                         cmds.append("sudo pacman -S --needed --noconfirm tailscale")
                     else:
+                        if not shutil.which("curl"):
+                            curl_install = {
+                                "apt": "sudo apt-get update && sudo apt-get install -y curl",
+                                "dnf": "sudo dnf install -y curl",
+                                "zypper": "sudo zypper --non-interactive install curl",
+                            }.get(pm)
+                            if not curl_install:
+                                raise RuntimeError("curl is not installed (needed to download Tailscale). Install curl, then rerun setup.")
+                            cmds.append(curl_install)
                         cmds.append("curl -fsSL https://tailscale.com/install.sh | sh")
                 if not ts_active:
                     cmds.append("sudo systemctl enable --now tailscaled")
@@ -1214,7 +1300,9 @@ def _setup_tailscale(ctx: SetupContext, port: int) -> str | None:
                     dl = _curl_run(["curl", "-fsSL", "https://tailscale.com/install.sh", "-o", str(script)])
                     if dl.returncode != 0:
                         raise RuntimeError(f"Tailscale download failed (curl exit {dl.returncode})")
-                    rc = subprocess.run(["sh", str(script)]).returncode
+                    # Agent mode: no stdin, so a sudo inside the installer can't sit waiting for a password.
+                    rc = subprocess.run(["sh", str(script)],
+                                        stdin=subprocess.DEVNULL if ctx.agent else None).returncode
             if rc != 0:
                 raise RuntimeError(f"Tailscale install failed (exit {rc})")
             ts = shutil.which("tailscale")
@@ -1335,6 +1423,7 @@ def _setup_tailscale(ctx: SetupContext, port: int) -> str | None:
                 ok_line(f"Tailscale Funnel enabled -> {url}")
                 break
             if "access denied" in log_text.lower():
+                proc.stop()
                 raise _AgentPause(
                     EXIT_NEEDS_SUDO,
                     "set Tailscale operator",
@@ -1856,11 +1945,16 @@ def run_server(ctx: SetupContext) -> None:
         cmd = _build_server_install_cmd(ctx, server_dir)
         print(f"Running: {' '.join(cmd)}")
         env = dict(os.environ, PORT=str(port), AGY_AT_HOME_SETUP="1")
+        if ctx.agent:
+            env["AGY_AT_HOME_AGENT"] = "1"   # server/install.sh then hides the passphrase
         local_bin = str(Path.home() / ".local" / "bin")   # where uv's installer puts it, maybe not on PATH yet
         if local_bin not in env.get("PATH", "").split(":"):
             env["PATH"] = local_bin + ":" + env.get("PATH", "")
         attempt_since = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        rc, out = system.run_streamed(cmd, env=env)
+        if ctx.agent:
+            rc, out = system.run_streamed(cmd, env=env, redact=_agent_redactor())
+        else:
+            rc, out = system.run_streamed(cmd, env=env)
         if rc != 0:
             journal = _get_server_journal(30, since=attempt_since)
             port_conflict = (
@@ -1935,6 +2029,8 @@ def run_server(ctx: SetupContext) -> None:
                     backend, _ = _tailscale_raw_status(ts)
                     if backend != "Running":
                         ts_retried = True
+                        if ctx.agent:   # keep the whole run inside an agent's command time limit
+                            pub_timeout = min(pub_timeout, AGENT_RETRY_HEALTH_TIMEOUT)
                         warn_line(f"Tailscale is {backend or 'not running'}; bringing it up and retrying public URL check...")
                         ensure_tailscale_running(ts, ctx=ctx)
                         continue
@@ -2512,7 +2608,7 @@ def run_live_test(ctx: SetupContext) -> None:
     while True:
         print("Running live end-to-end test (same as `agy-at-home doctor --live`)...")
         report = doctor.Report()
-        doctor.live_test(report, bridge_ok=True)
+        doctor.live_test(report, bridge_ok=True, timeout=AGENT_LIVE_TEST_TIMEOUT if ctx.agent else 300)
         if report.fails == 0:
             ok_line("Live test passed!")
             break

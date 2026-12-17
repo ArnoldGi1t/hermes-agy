@@ -80,13 +80,16 @@ CONF_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/agy-at-home"
 SUDO=""
 OWN=""
 if [ "$USE_SUDO" -eq 1 ]; then
-  if [ ! -t 0 ]; then
+  # No terminal, or a coding agent (its shell may have a pseudo-terminal nobody types into):
+  # never ask for a password; hand the user one command instead.
+  if [ ! -t 0 ] || [ "${AGY_AT_HOME_AGENT:-}" = "1" ]; then
     if command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
       SUDO="sudo -n"
     else
+      QUOTED_DIR="'$(printf '%s' "$REPO_DIR" | sed "s/'/'\\\\''/g")'"
       echo "AGY-AT-HOME INSTALL: NEEDS SUDO"
       echo "Tell the user: run this command in your own terminal:"
-      echo "cd $REPO_DIR && ./install.sh --yes"
+      echo "cd $QUOTED_DIR && ./install.sh --yes"
       echo "Then continue with: agy-at-home setup --agent"
       exit 10
     fi

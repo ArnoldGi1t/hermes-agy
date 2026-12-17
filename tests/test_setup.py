@@ -1620,3 +1620,76 @@ class TailscaleAndAgentModeTest(unittest.TestCase):
         help_txt = help_buf.getvalue()
         for code in ("10", "11", "12"):
             self.assertIn(code, help_txt)
+
+
+class AgentReviewFixesTest(unittest.TestCase):
+    """Fixes from the 0.6 review: passphrase hidden, detached tailscale reused, curl in sudo line."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="agy-review-fix-test-"))
+
+    def tearDown(self):
+        import shutil as _sh
+        _sh.rmtree(self.tmp, ignore_errors=True)
+
+    def test_redactor_hides_passphrase_lines(self):
+        state_dir = self.tmp / "state"
+        state_dir.mkdir()
+        (state_dir / "passphrase").write_text("correct-horse-battery\n")
+        with mock.patch.object(config, "server_state_dir", return_value=state_dir):
+            redact = setup._agent_redactor()
+            out1 = redact("Passphrase (asked once when you connect the app): correct-horse-battery\n")
+            out2 = redact("something correct-horse-battery something\n")
+            out3 = redact("MCP URL: https://x/mcp\n")
+        self.assertNotIn("correct-horse-battery", out1 + out2)
+        self.assertIn("agy-at-home server passphrase", out1)
+        self.assertEqual(out3, "MCP URL: https://x/mcp\n")
+
+    def test_run_streamed_applies_redact(self):
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc, out = system.run_streamed(
+                ["sh", "-c", "echo keep; echo 'Passphrase: s3cret'"],
+                redact=lambda line: "HIDDEN\n" if "s3cret" in line else line,
+            )
+        self.assertEqual(rc, 0)
+        self.assertNotIn("s3cret", buf.getvalue() + out)
+        self.assertIn("keep", buf.getvalue())
+
+    def test_server_install_hides_passphrase_in_agent_mode(self):
+        text = (Path(__file__).resolve().parent.parent / "server" / "install.sh").read_text()
+        i = text.index('if [ "${AGY_AT_HOME_AGENT:-}" = "1" ]; then')
+        self.assertLess(i, text.index('echo "Passphrase (asked once'))
+
+    def test_detached_reused_while_running(self):
+        log_path = self.tmp / "tailscale-up.log"
+        with mock.patch.object(config, "write_private", side_effect=lambda p, t: Path(p).write_text(t)), \
+             mock.patch.object(setup, "_detached_alive", return_value=True):
+            fake = mock.Mock(pid=4242)
+            with mock.patch.object(subprocess, "Popen", return_value=fake) as popen:
+                first = setup._start_detached_logged(["tailscale", "up"], log_path)
+                second = setup._start_detached_logged(["tailscale", "up"], log_path)
+        self.assertEqual(popen.call_count, 1)
+        self.assertFalse(first.reused)
+        self.assertTrue(second.reused)
+        self.assertEqual(second.pid, 4242)
+
+    def test_detached_restarted_when_previous_gone(self):
+        log_path = self.tmp / "tailscale-up.log"
+        log_path.with_suffix(".pid").write_text("999999\n")
+        with mock.patch.object(config, "write_private", side_effect=lambda p, t: Path(p).write_text(t)), \
+             mock.patch.object(setup, "_detached_alive", return_value=False), \
+             mock.patch.object(subprocess, "Popen", return_value=mock.Mock(pid=7)) as popen:
+            d = setup._start_detached_logged(["tailscale", "up"], log_path)
+        self.assertEqual(popen.call_count, 1)
+        self.assertEqual(log_path.with_suffix(".pid").read_text().strip(), "7")
+        self.assertFalse(d.reused)
+
+    def test_detached_stop_removes_pid_file(self):
+        log_path = self.tmp / "tailscale-funnel.log"
+        pid_path = log_path.with_suffix(".pid")
+        pid_path.write_text("7\n")
+        proc = mock.Mock()
+        setup._Detached(7, log_path, proc).stop()
+        proc.terminate.assert_called_once()
+        self.assertFalse(pid_path.exists())

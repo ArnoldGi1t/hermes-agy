@@ -252,7 +252,7 @@ Paste this prompt into any coding agent (opencode free models, Claude Code, Code
 Set up AGY at Home on this Linux machine. Follow these steps in order. Do only what they say.
 
 1. Run this (it can take a few minutes; allow at least 10 minutes for the command):
-   cd ~ && (test -d agy-at-home || git clone https://github.com/Wizhill05/agy-at-home.git) && cd agy-at-home && git pull --ff-only && ./install.sh --yes
+   cd ~ && (test -d agy-at-home || git clone https://github.com/Wizhill05/agy-at-home.git) && cd agy-at-home && git pull --ff-only && AGY_AT_HOME_AGENT=1 ./install.sh --yes
    - Exit 0: go to step 2.
    - Exit 10: show the user the command it printed, ask them to run it in their own terminal, wait until they say done, then go to step 2.
    - Any other exit: show the user the output and stop.
@@ -262,6 +262,7 @@ Set up AGY at Home on this Linux machine. Follow these steps in order. Do only w
 4. Exit 11: copy every line from "Tell the user" to the end of the block to the user, word for word. Wait until they say done, then go back to step 2.
 5. Exit 12: run `agy-at-home doctor`, show the user its output, and stop.
 6. Exit 0: run `agy-at-home config`, show the user its output, and stop.
+7. Any other exit code: show the user the output and stop.
 
 Rules:
 - Never run `agy-at-home setup` without `--agent`.

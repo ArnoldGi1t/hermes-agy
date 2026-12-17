@@ -364,7 +364,7 @@ def doctor(live: bool = False) -> int:
     return 1 if r.fails else 0
 
 
-def live_test(r: Report, bridge_ok: bool) -> None:
+def live_test(r: Report, bridge_ok: bool, timeout: int = 300) -> None:
     if not bridge_ok:
         r.line("fail", "skipped: bridge is not runnable")
         return
@@ -381,7 +381,7 @@ def live_test(r: Report, bridge_ok: bool) -> None:
             started=False,
             task=False,
             window="0",
-            timeout="300",
+            timeout=str(timeout),
         )
         sink = _LiveSink()
         prompt = "Connectivity test from agy-at-home. Don't read or change any files; just hand in the single word OK."

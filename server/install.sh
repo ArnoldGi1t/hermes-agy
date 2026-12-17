@@ -322,7 +322,9 @@ done
 echo
 echo "service: $(systemctl --user is-active agy-at-home-server.service || true)"
 echo "MCP URL: $URL/mcp"
-if [ -s "$STATE_DIR/passphrase" ]; then
+if [ "${AGY_AT_HOME_AGENT:-}" = "1" ]; then
+  echo "Passphrase: hidden (run 'agy-at-home server passphrase' in your own terminal to see it)"
+elif [ -s "$STATE_DIR/passphrase" ]; then
   echo "Passphrase (asked once when you connect the app): $(cat "$STATE_DIR/passphrase")"
 else
   echo "Passphrase: (not generated yet — check 'agy-at-home server logs')"
