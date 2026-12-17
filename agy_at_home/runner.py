@@ -13,8 +13,12 @@ from agy_at_home import config
 
 EXIT_HINTS = {
     1: "timeout, browser or account error",
-    3: "the model had no tools after a retry (tool quota is probably used up)",
+    3: "Gemini reported no tools in this chat after a retry (connector off, tool-call limit, or server restarted)",
     4: "no live session (--inbox-only)",
+    5: "plan or mode not available for this account",
+    6: "connector missing in this account",
+    7: "usage limit reached",
+    8: "MCP server or tunnel is down",
 }
 SAVED = ("cwd", "model", "started", "chat", "qids")
 HISTORY_KEEP = 6
