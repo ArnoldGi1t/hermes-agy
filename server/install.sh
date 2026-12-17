@@ -15,7 +15,7 @@ cd "$(dirname "$0")"
 DIR="$PWD"
 
 usage() {
-  sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,12p' "./$(basename "$0")" | sed 's/^# \{0,1\}//'
 }
 
 ORIG_ARGS=("$@")
@@ -106,8 +106,20 @@ existing_conf() {
   grep -m1 "^$1=" "$CONF/server.env" 2>/dev/null | cut -d= -f2- || true
 }
 EXISTING_PORT="$(existing_conf PORT)"
+EXISTING_PORT="${EXISTING_PORT#\"}"
+EXISTING_PORT="${EXISTING_PORT%\"}"
+EXISTING_PORT="${EXISTING_PORT#\'}"
+EXISTING_PORT="${EXISTING_PORT%\'}"
 EXISTING_STATE="$(existing_conf STATE_DIR)"
 PORT_VAL="${PORT:-${EXISTING_PORT:-8791}}"
+PORT_VAL="${PORT_VAL#\"}"
+PORT_VAL="${PORT_VAL%\"}"
+PORT_VAL="${PORT_VAL#\'}"
+PORT_VAL="${PORT_VAL%\'}"
+if ! [[ "$PORT_VAL" =~ ^[0-9]+$ ]] || [ "$PORT_VAL" -lt 1 ] || [ "$PORT_VAL" -gt 65535 ]; then
+  echo "error: invalid PORT value: $PORT_VAL (must be an integer between 1 and 65535)" >&2
+  exit 1
+fi
 STATE_DIR="${STATE_DIR:-${EXISTING_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/agy-at-home}}"
 STATE_DIR="${STATE_DIR/#\~/$HOME}"
 
@@ -147,7 +159,7 @@ try:
     props = dict(line.split("=", 1) for line in r.stdout.splitlines() if "=" in line)
     if props.get("ActiveState") == "active":
         main_pid = int(props.get("MainPID") or 0)
-        cgroup = props.get("ControlGroup", "")
+        cgroup = props.get("ControlGroup", "").strip()
         pid = None
         try:
             ss = subprocess.run(["ss", "-ltnpH", f"sport = :{port}"], capture_output=True, text=True, timeout=5)
@@ -161,7 +173,16 @@ try:
                 ours = True
             elif cgroup:
                 try:
-                    ours = cgroup in open(f"/proc/{pid}/cgroup").read()
+                    with open(f"/proc/{pid}/cgroup") as f:
+                        proc_cg = f.read()
+                    cg_prefix = cgroup.rstrip("/") + "/"
+                    for line in proc_cg.splitlines():
+                        parts = line.split(":", 2)
+                        if len(parts) == 3:
+                            cg_path = parts[2].strip()
+                            if cg_path == cgroup or cg_path.startswith(cg_prefix):
+                                ours = True
+                                break
                 except OSError:
                     ours = False
         elif existing_port and existing_port == str(port):
@@ -308,6 +329,7 @@ else
 fi
 echo "Config:  $CONF/server.env   (edit, then ./run.sh restart)"
 if [ "${AGY_AT_HOME_SETUP:-}" != "1" ]; then
-  loginctl show-user "$USER" -p Linger 2>/dev/null | grep -q yes || \
-    echo "Tip: run 'sudo loginctl enable-linger $USER' so the services start at boot without a login."
+  CUR_USER="${USER:-$(id -un)}"
+  loginctl show-user "$CUR_USER" -p Linger 2>/dev/null | grep -q yes || \
+    echo "Tip: run 'sudo loginctl enable-linger $CUR_USER' so the services start at boot without a login."
 fi
