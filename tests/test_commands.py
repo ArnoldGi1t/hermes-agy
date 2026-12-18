@@ -178,6 +178,73 @@ class StatusCommandTest(unittest.TestCase):
             self.assertEqual(payload["model"], "fast")
             self.assertEqual(payload["connector"], "My Home")
 
+            # No model in the file: status shows the same default as `model` (best), not deep.
+            self.conf.write_text("AGY_AT_HOME_ACCOUNT=user@example.com\n")
+            rc3, out3, err3 = _run_main(["status", "--json"])
+            self.assertEqual(rc3, 0, err3)
+            self.assertEqual(json.loads(out3)["model"], "best")
+
+
+class FindBrowserPidsTest(unittest.TestCase):
+    """Chromium browsers rewrite /proc/<pid>/cmdline into one space-joined string."""
+
+    def _proc(self, entries: dict[str, bytes]) -> Path:
+        root = Path(tempfile.mkdtemp())
+        for pid, raw in entries.items():
+            (root / pid).mkdir()
+            (root / pid / "cmdline").write_bytes(raw)
+        return root
+
+    def test_matches_nul_separated_and_rewritten_cmdlines(self) -> None:
+        prof = "/home/u/.config/agy-at-home/browser-profile"
+        root = self._proc({
+            # NUL-separated arguments (as launched)
+            "101": b"\x00".join([b"/usr/bin/brave", f"--user-data-dir={prof}".encode(),
+                                 b"--remote-debugging-port=9226"]) + b"\x00",
+            # Chrome's rewritten title: one string with spaces, often with trailing padding
+            "102": f"/opt/google/chrome/chrome --user-data-dir={prof} --profile-directory=Default "
+                   f"--remote-debugging-port=9226 --headless=new".encode() + b"\x00\x00",
+            # same profile, other port: someone else's browser
+            "103": f"/opt/google/chrome/chrome --user-data-dir={prof} --remote-debugging-port=9333".encode(),
+            # a profile that only starts with ours
+            "104": f"/opt/google/chrome/chrome --user-data-dir={prof}-2 --remote-debugging-port=9226".encode(),
+            # renderer child: has the profile but not the port flag
+            "105": f"/opt/google/chrome/chrome --type=renderer --user-data-dir={prof}".encode(),
+        })
+        with mock.patch.object(commands, "_PROC_ROOT", root):
+            pids = commands._find_bridge_browser_pids(Path(prof), "9226")
+        self.assertEqual(pids, [101, 102])
+
+
+class SameBrowserTest(unittest.TestCase):
+    """Commands on PATH are often launcher scripts for the real browser binary."""
+
+    def test_launcher_scripts_count_as_the_browser_they_start(self) -> None:
+        root = Path(tempfile.mkdtemp())
+        (root / "opt" / "brave").mkdir(parents=True)
+        (root / "lib" / "chromium").mkdir(parents=True)
+        (root / "bin").mkdir()
+        brave = root / "opt" / "brave" / "brave"
+        brave.write_bytes(b"\x7fELF binary")
+        launcher = root / "opt" / "brave" / "brave-browser"
+        launcher.write_text('#!/bin/bash\nHERE="${0%/*}"\nexec "$HERE/brave" "$@"\n')
+        (root / "bin" / "brave-browser").symlink_to(launcher)
+        chromium = root / "lib" / "chromium" / "chromium"
+        chromium.write_bytes(b"\x7fELF binary")
+        deb = root / "bin" / "chromium"
+        deb.write_text(f"#!/bin/sh\nLIBDIR={root}/lib/chromium\nexec $LIBDIR/chromium \"$@\"\n")
+        other = root / "bin" / "other"
+        other.write_bytes(b"\x7fELF other")
+
+        same = commands._same_browser
+        self.assertTrue(same(str(brave), str(brave)))
+        self.assertTrue(same(str(root / "bin" / "brave-browser"), str(brave)))   # symlink -> script, same folder
+        self.assertTrue(same(str(deb), str(chromium)))                            # script naming the folder
+        self.assertFalse(same(str(other), str(brave)))                            # another binary
+        self.assertFalse(same(str(deb), str(brave)))                              # script for another browser
+        self.assertFalse(same(None, str(brave)))
+        self.assertFalse(same(str(brave), None))
+
 
 class BrowserCommandTest(unittest.TestCase):
     def setUp(self) -> None:
