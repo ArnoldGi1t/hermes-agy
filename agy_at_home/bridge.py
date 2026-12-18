@@ -727,6 +727,77 @@ def _find_connector_item(br: Browser, connector: str, tries: int = 4, delay: flo
     return None, items
 
 
+def _env_seconds(name: str, default: int) -> int:
+    try:
+        return max(1, int(os.environ.get(name, "")))
+    except ValueError:
+        return default
+
+
+# The prompt box shows up before the rest of the page: on a slow connection the Chat/Task switch
+# and the mode picker can take many seconds more, so wait for the whole page before looking.
+PAGE_LOAD_WAIT = _env_seconds("AGY_AT_HOME_PAGE_WAIT", 60)
+TASK_TOGGLE_WAIT = _env_seconds("AGY_AT_HOME_TASK_WAIT", 30)
+TASK_TOGGLE_KNOWN_ABSENT_WAIT = 3     # accounts we've already seen without Task mode
+TASK_MODE_CACHE = CACHE_DIR / "task-mode.json"
+
+
+def wait_page_loaded(br: Browser, timeout_s: int | None = None) -> bool:
+    """Wait for the Gemini page to finish loading (document.readyState "complete"). Never raises:
+    a page that is still loading after the timeout is logged and we carry on."""
+    timeout_s = timeout_s or PAGE_LOAD_WAIT
+    try:
+        br.wait_fn('document.readyState === "complete"', timeout_s * 1000)
+        return True
+    except (RuntimeError, subprocess.TimeoutExpired):
+        log(f"the Gemini page is still loading after {timeout_s}s; carrying on")
+        return False
+
+
+def _task_mode_known(account: str) -> bool | None:
+    try:
+        data = json.loads(TASK_MODE_CACHE.read_text())
+        value = data.get((account or "default").lower())
+        return value if isinstance(value, bool) else None
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def _remember_task_mode(account: str, has_task: bool) -> None:
+    try:
+        try:
+            data = json.loads(TASK_MODE_CACHE.read_text())
+            if not isinstance(data, dict):
+                data = {}
+        except (OSError, ValueError):
+            data = {}
+        data[(account or "default").lower()] = has_task
+        TASK_MODE_CACHE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = TASK_MODE_CACHE.with_name(TASK_MODE_CACHE.name + ".tmp")
+        tmp.write_text(json.dumps(data, indent=1))
+        tmp.replace(TASK_MODE_CACHE)
+    except OSError:
+        pass
+
+
+def find_task_toggle(br: Browser, account: str = "", wait_s: int | None = None) -> str | None:
+    """The ref of the Chat/Task switch's "Task" button, or None if it never shows up.
+    Looks for up to `wait_s` seconds (default: AGY_AT_HOME_TASK_WAIT, or a few seconds for an
+    account already seen without Task mode) and remembers the answer per account."""
+    known = _task_mode_known(account)
+    if wait_s is None:
+        wait_s = TASK_TOGGLE_KNOWN_ABSENT_WAIT if known is False else TASK_TOGGLE_WAIT
+    tries = max(1, int(wait_s))         # one look a second
+    ref = br.try_ref(r'button "Task"', tries=tries, delay=1.0)
+    if ref:
+        if known is not True:
+            _remember_task_mode(account, True)
+        return ref
+    if known is not True:               # one slow load shouldn't erase a Task mode we've seen before
+        _remember_task_mode(account, False)
+    return None
+
+
 def start_chat(br: Browser, project: Path, qid: str, question: str, window: int, model: str | None,
                task: bool = False, account: str = ACCOUNT, connector: str | None = None) -> str:
     connector = connector or CONNECTOR
@@ -734,7 +805,8 @@ def start_chat(br: Browser, project: Path, qid: str, question: str, window: int,
     br.run("tab", "close", check=False)            # the previous session's tab, if any
     br.run("tab", "new", chat_url(account))
     br.wait_fn('!!document.querySelector(".ql-editor")', 30000)
-    check_account(br, account)
+    wait_page_loaded(br)
+    shown_email = check_account(br, account)
     if account:
         log(f"account: {account}")
     if model:
@@ -756,13 +828,15 @@ def start_chat(br: Browser, project: Path, qid: str, question: str, window: int,
         global _PICKED_LABEL
         _PICKED_LABEL = current
     if task:   # Task mode (the Chat/Task switch under the prompt box)
-        task_btn = br.try_ref(r'button "Task"', tries=2, delay=0.5)
+        task_btn = find_task_toggle(br, shown_email or account)
         if task_btn:
             br.run("click", task_btn)
             # The editor cycles the placeholder ("Describe task" / "Try @ for more"), so prefer the toggle state
             br.wait_fn('[...document.querySelectorAll("button[aria-pressed=true]")].some(b => b.innerText.trim() === "Task") || '
                        '/describe (a )?task/i.test(document.querySelector(".ql-editor")?.dataset.placeholder || "")', 15000)
             log("mode: Task")
+        elif _task_mode_known(shown_email or account):
+            log(f"the Task switch didn't load within {TASK_TOGGLE_WAIT}s (slow connection?); using Chat for this chat")
         else:
             log("this account has no Task mode; using Chat")
     dlg = _visible_dialog(br)
@@ -810,13 +884,14 @@ def probe_account(account: str | None = None, connector: str | None = None) -> d
     br.run("tab", "new", chat_url(account))
     try:
         br.wait_fn('!!document.querySelector(".ql-editor")', 30000)
+        wait_page_loaded(br)
         shown_account = check_account(br, account)
         url = br.run("get", "url", check=False)
         m_prefix = re.match(r"(https://[^/]+/u/\d+)", url) or re.match(r"(https://[^/]+)", url)
         url_prefix = m_prefix.group(1) if m_prefix else "https://gemini.google.com"
 
         modes: dict[str, bool] = {"auto": True, "fast": False, "deep": False, "code": False}
-        if br.try_ref(r'button "Open mode picker', tries=5, delay=0.5):
+        if br.try_ref(r'button "Open mode picker', tries=10, delay=1.0):
             initial = _read_picker_mode(br.run("snapshot", "-i"))
             labels: dict[str, str] = {}
             for key in ("fast", "deep", "code"):
@@ -829,7 +904,8 @@ def probe_account(account: str | None = None, connector: str | None = None) -> d
             back = back or next((k for k in MODELS if MODELS[k].lower() == initial.lower()), "auto")
             _select_mode(br, MODELS[back])
 
-        task_mode = bool(br.try_ref(r'button "Task"', tries=2, delay=0.5))
+        # Setup reports this once, so give the switch the full wait even if we've seen no Task mode before
+        task_mode = bool(find_task_toggle(br, shown_account or account, wait_s=TASK_TOGGLE_WAIT))
 
         has_connector = False
         box = br.try_ref(r'textbox "Enter a prompt for Gemini"', tries=3, delay=0.5)

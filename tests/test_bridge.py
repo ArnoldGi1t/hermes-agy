@@ -216,6 +216,7 @@ class FakeBrowser:
         allowed_modes: set[str] | None = None,
         upgrade_on_locked: bool = True,
         has_task: bool = True,
+        task_after: int = 0,
         menu_items: list[str] | None = None,
         blocking_dialog: dict | None = None,
         reply: str = "",
@@ -228,6 +229,9 @@ class FakeBrowser:
         self.allowed_modes = allowed_modes if allowed_modes is not None else {"Auto"}
         self.upgrade_on_locked = upgrade_on_locked
         self.has_task = has_task
+        self.task_after = task_after          # the Task switch shows up only after this many snapshots
+        self.snapshots = 0
+        self.waits: list[str] = []
         self.menu_items = menu_items if menu_items is not None else ["AGY at Home"]
         self.blocking_dialog = blocking_dialog
         self.reply = reply
@@ -251,7 +255,7 @@ class FakeBrowser:
             for idx, label in enumerate(("Auto", "Everyday help", "Deeper analysis", "Code & complex work"), start=10):
                 prefix = "Selected " if label == self.mode else ""
                 lines.append(f'menuitemradio "{prefix}{label}" [ref=e{idx}]')
-        if self.has_task:
+        if self.has_task and self.snapshots > self.task_after:
             lines.append('button "Task" [ref=e2]')
         lines.append('textbox "Enter a prompt for Gemini" [ref=e3]')
         if self.mention_open:
@@ -269,6 +273,7 @@ class FakeBrowser:
         if args[:2] == ("get", "url"):
             return self.chat_url if self.sent_enter else self.url
         if args[:2] == ("snapshot", "-i"):
+            self.snapshots += 1
             return self._snapshot()
         if args[0] == "wait":
             return ""
@@ -305,6 +310,8 @@ class FakeBrowser:
         return ""
 
     def wait_fn(self, js: str, timeout_ms: int) -> None:
+        self.waits.append(js)
+        self.commands.append(("wait_fn", js))
         return None
 
     def eval(self, js: str):
@@ -325,8 +332,11 @@ class FakeBrowser:
         return None
 
     def try_ref(self, pattern: str, tries: int = 2, delay: float = 0.5) -> str | None:
-        m = re.search(pattern + r'[^\n]*?\bref=(e\d+)', self.run("snapshot", "-i"))
-        return "@" + m.group(1) if m else None
+        for _ in range(tries):
+            m = re.search(pattern + r'[^\n]*?\bref=(e\d+)', self.run("snapshot", "-i"))
+            if m:
+                return "@" + m.group(1)
+        return None
 
     def ref(self, pattern: str, tries: int = 10) -> str:
         found = self.try_ref(pattern, tries=1, delay=0)
@@ -377,6 +387,64 @@ class BridgePlansAndErrorsTest(unittest.TestCase):
             patcher = mock.patch.object(bridge, name, value)
             patcher.start()
             self.addCleanup(patcher.stop)
+        cache = tempfile.TemporaryDirectory()
+        self.addCleanup(cache.cleanup)
+        patcher = mock.patch.object(bridge, "TASK_MODE_CACHE", Path(cache.name) / "task-mode.json")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _start(self, fb: "FakeBrowser", task: bool = True) -> tuple[str, str]:
+        err = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(bridge, "ensure_browser"), \
+                mock.patch("time.sleep"), \
+                redirect_stderr(err):
+            url = bridge.start_chat(fb, Path(tmp), "q1", "hello", 0, "auto", task=task, account="")
+        return url, err.getvalue()
+
+    def test_waits_for_full_page_load_before_looking_for_controls(self) -> None:
+        fb = FakeBrowser(allowed_modes={"Auto"})
+        self._start(fb)
+        loaded = fb.commands.index(("wait_fn", 'document.readyState === "complete"'))
+        first_look = fb.commands.index(("snapshot", "-i"))
+        self.assertLess(loaded, first_look)
+
+    def test_slow_task_switch_is_found_and_clicked(self) -> None:
+        # On a slow connection the switch appears seconds after the prompt box.
+        fb = FakeBrowser(allowed_modes={"Auto"}, task_after=12)
+        url, err = self._start(fb)
+        self.assertEqual(url, fb.chat_url)
+        self.assertIn(("click", "@e2"), fb.commands)
+        self.assertIn("mode: Task", err)
+        self.assertNotIn("no Task mode", err)
+        self.assertEqual(bridge._task_mode_known("user@example.com"), True)
+
+    def test_account_without_task_mode_is_remembered_and_checked_quickly_next_time(self) -> None:
+        fb = FakeBrowser(allowed_modes={"Auto"}, has_task=False)
+        _, err = self._start(fb)
+        self.assertIn("this account has no Task mode; using Chat", err)
+        self.assertEqual(bridge._task_mode_known("user@example.com"), False)
+        first = fb.snapshots
+
+        fb2 = FakeBrowser(allowed_modes={"Auto"}, has_task=False)
+        self._start(fb2)
+        self.assertLess(fb2.snapshots, first - 20)      # 3 looks instead of 30
+
+    def test_known_task_account_on_slow_load_says_so_and_keeps_the_memory(self) -> None:
+        bridge._remember_task_mode("user@example.com", True)
+        fb = FakeBrowser(allowed_modes={"Auto"}, task_after=10_000)
+        _, err = self._start(fb)
+        self.assertIn("didn't load within", err)
+        self.assertNotIn("no Task mode", err)
+        self.assertEqual(bridge._task_mode_known("user@example.com"), True)
+
+    def test_page_still_loading_is_logged_not_fatal(self) -> None:
+        br = mock.Mock()
+        br.wait_fn.side_effect = RuntimeError("agent-browser wait --fn: timeout")
+        err = io.StringIO()
+        with redirect_stderr(err):
+            self.assertFalse(bridge.wait_page_loaded(br, timeout_s=5))
+        self.assertIn("still loading after 5s", err.getvalue())
 
     def test_upgrade_modal_detected_dismissed_and_raises_plan_error(self) -> None:
         fb = FakeBrowser(allowed_modes={"Auto"}, upgrade_on_locked=True, has_task=False)

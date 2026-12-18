@@ -149,7 +149,7 @@ class CLITest(unittest.TestCase):
     def test_version(self):
         r = self.run_cli("--version")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(r.stdout.strip(), "agy-at-home 0.7.0")
+        self.assertEqual(r.stdout.strip(), "agy-at-home 0.7.1")
 
     def test_help_and_uninstall_help(self):
         r = self.run_cli("--help")

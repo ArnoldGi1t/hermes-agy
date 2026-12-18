@@ -68,5 +68,11 @@
 # N > 0 = keep one chat open for N minutes and queue follow-ups into it.
 #AGY_AT_HOME_WINDOW=0
 
+# On a slow connection the Gemini page keeps loading after the prompt box appears.
+# Seconds to wait for the page to finish loading (default: 60), and then for the
+# Chat/Task switch to show up (default: 30). Raise them if you see "using Chat" on a slow line.
+#AGY_AT_HOME_PAGE_WAIT=60
+#AGY_AT_HOME_TASK_WAIT=30
+
 # Cache folder for saved sessions, active run markers, last CLI session and agent.log.
 #AGY_AT_HOME_CACHE=~/.cache/agy-at-home

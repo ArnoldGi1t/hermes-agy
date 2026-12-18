@@ -194,6 +194,8 @@ Settings live in `~/.config/agy-at-home/config` as `KEY=VALUE` lines, or in the 
 | `AGY_AT_HOME_MODEL` | `deep` | Default model for `ask` and `acp` (`deep`, `code`, `fast`, or `auto`) |
 | `AGY_AT_HOME_TIMEOUT` | `3600` | Seconds to wait for an answer |
 | `AGY_AT_HOME_WINDOW` | `0` | Minutes to keep one chat open for follow-ups (`0` closes after each turn) |
+| `AGY_AT_HOME_PAGE_WAIT` | `60` | Seconds to wait for the Gemini page to finish loading before using it |
+| `AGY_AT_HOME_TASK_WAIT` | `30` | Seconds to look for the Chat/Task switch once the page has loaded (raise it on a slow connection) |
 | `AGY_AT_HOME_ACCOUNT` | Browser default | Expected Google account email |
 | `AGY_AT_HOME_CONNECTOR` | `AGY at Home` | Connector name in the web app's `@` menu |
 | `AGY_AT_HOME_CDP_PORT` | `9226` | Browser DevTools debugging port |
