@@ -315,6 +315,8 @@ class FakeBrowser:
         return None
 
     def eval(self, js: str):
+        if "accounts.google.com" in js and "sign in" in js:
+            return getattr(self, "signed_out", False)
         if "Google Account" in js:
             return self.account_label
         if '[role="dialog"]' in js:
@@ -389,7 +391,7 @@ class BridgePlansAndErrorsTest(unittest.TestCase):
             self.addCleanup(patcher.stop)
         cache = tempfile.TemporaryDirectory()
         self.addCleanup(cache.cleanup)
-        patcher = mock.patch.object(bridge, "TASK_MODE_CACHE", Path(cache.name) / "task-mode.json")
+        patcher = mock.patch.object(bridge, "ACCOUNT_CACHE", Path(cache.name) / "accounts.json")
         patcher.start()
         self.addCleanup(patcher.stop)
 
@@ -445,6 +447,105 @@ class BridgePlansAndErrorsTest(unittest.TestCase):
         with redirect_stderr(err):
             self.assertFalse(bridge.wait_page_loaded(br, timeout_s=5))
         self.assertIn("still loading after 5s", err.getvalue())
+
+    # ---- model "best": Neon on a paid plan, Auto otherwise, tested at the start of every chat
+
+    def _best(self, fb: "FakeBrowser", account: str = "") -> str:
+        err = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(bridge, "ensure_browser"), \
+                mock.patch("time.sleep"), \
+                redirect_stderr(err):
+            bridge.start_chat(fb, Path(tmp), "q1", "hello", 0, "best", task=False, account=account)
+        return err.getvalue()
+
+    @staticmethod
+    def _tried_deep(fb: "FakeBrowser") -> bool:
+        return ("click", "@e12") in fb.commands     # the "Deeper analysis" menu item
+
+    def test_best_uses_neon_on_a_paid_account(self) -> None:
+        fb = FakeBrowser(allowed_modes={"Auto", "Everyday help", "Deeper analysis", "Code & complex work"})
+        err = self._best(fb)
+        self.assertEqual(fb.mode, "Deeper analysis")
+        self.assertIn("model: Deeper analysis", err)
+        self.assertEqual(bridge.known_plan("user@example.com"), "paid")
+
+    def test_best_falls_back_to_auto_on_a_free_account_and_remembers(self) -> None:
+        fb = FakeBrowser(allowed_modes={"Auto"}, upgrade_on_locked=True, initial_mode="Auto")
+        err = self._best(fb)
+        self.assertEqual(fb.mode, "Auto")
+        self.assertIn("can't use Neon (Gemini asks to upgrade); using Auto", err)
+        self.assertIsNone(fb.upgrade_modal_heading)      # the upgrade prompt was dismissed
+        self.assertTrue(fb.sent_enter)                    # and the chat still went out
+        self.assertEqual(bridge.known_plan("user@example.com"), "free")
+
+        fb2 = FakeBrowser(allowed_modes={"Auto"}, upgrade_on_locked=True)
+        err2 = self._best(fb2)
+        self.assertFalse(self._tried_deep(fb2))          # known free: straight to Auto
+        self.assertIn("has no paid plan", err2)
+
+    def test_best_retries_neon_once_the_free_answer_is_old(self) -> None:
+        bridge.remember_plan("user@example.com", False)
+        data = json.loads(bridge.ACCOUNT_CACHE.read_text())
+        data["user@example.com"]["plan_checked"] -= bridge.FREE_PLAN_RECHECK + 1
+        bridge.ACCOUNT_CACHE.write_text(json.dumps(data))
+        fb = FakeBrowser(allowed_modes={"Auto", "Deeper analysis"})   # upgraded since
+        self._best(fb)
+        self.assertEqual(fb.mode, "Deeper analysis")
+        self.assertEqual(bridge.known_plan("user@example.com"), "paid")
+
+    def test_best_notices_a_switch_from_a_pro_to_a_free_account(self) -> None:
+        pro = FakeBrowser(account_label="Google Account: Pro (pro@example.com)",
+                          allowed_modes={"Auto", "Deeper analysis"})
+        self._best(pro)
+        self.assertEqual(pro.mode, "Deeper analysis")
+
+        # Signed out of the pro account and into a free one: the new email has no record, so Neon is
+        # tried, Gemini asks to upgrade, and the chat goes out in Auto.
+        free = FakeBrowser(account_label="Google Account: Free (free@example.com)", allowed_modes={"Auto"})
+        err = self._best(free)
+        self.assertEqual(free.mode, "Auto")
+        self.assertIn("free@example.com can't use Neon", err)
+        self.assertEqual(bridge.known_plan("pro@example.com"), "paid")
+        self.assertEqual(bridge.known_plan("free@example.com"), "free")
+
+    def test_best_on_a_pro_account_that_lost_its_plan(self) -> None:
+        bridge.remember_plan("user@example.com", True)
+        fb = FakeBrowser(allowed_modes={"Auto"}, upgrade_on_locked=True)
+        err = self._best(fb)
+        self.assertEqual(fb.mode, "Auto")
+        self.assertIn("using Auto", err)
+        self.assertEqual(bridge.known_plan("user@example.com"), "free")
+
+    def test_best_keeps_a_paid_record_when_the_picker_just_did_not_switch(self) -> None:
+        bridge.remember_plan("user@example.com", True)
+        fb = FakeBrowser(allowed_modes={"Auto"}, upgrade_on_locked=False)
+        self._best(fb)
+        self.assertEqual(fb.mode, "Auto")
+        self.assertEqual(bridge.known_plan("user@example.com"), "paid")
+
+    def test_signed_out_browser_gets_a_clear_error(self) -> None:
+        fb = FakeBrowser(account_label="", allowed_modes={"Auto"})
+        fb.signed_out = True
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(bridge, "ensure_browser"), \
+                mock.patch("time.sleep"):
+            with self.assertRaises(bridge.SignedOutError) as ctx:
+                bridge.start_chat(fb, Path(tmp), "q1", "hello", 0, "best", task=False, account="")
+        self.assertIn("agy-at-home browser open", str(ctx.exception))
+        self.assertFalse(fb.sent_enter)
+
+    def test_pinned_account_signed_out_and_another_signed_in(self) -> None:
+        fb = FakeBrowser(account_label="Google Account: Free (free@example.com)", allowed_modes={"Auto"})
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(bridge, "ensure_browser"), \
+                mock.patch("time.sleep"):
+            with self.assertRaises(RuntimeError) as ctx:
+                bridge.start_chat(fb, Path(tmp), "q1", "hello", 0, "best", task=False, account="pro@example.com")
+        msg = str(ctx.exception)
+        self.assertIn("signed in as free@example.com", msg)
+        self.assertIn("agy-at-home account use free@example.com", msg)
+        self.assertFalse(fb.sent_enter)
 
     def test_upgrade_modal_detected_dismissed_and_raises_plan_error(self) -> None:
         fb = FakeBrowser(allowed_modes={"Auto"}, upgrade_on_locked=True, has_task=False)

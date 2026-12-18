@@ -130,6 +130,31 @@ class ProtocolTest(unittest.TestCase):
         done = [u["toolCallId"] for u in a.kinds("tool_call_update")]
         self.assertEqual(done, ["agyh-a-read"])  # the stray end without a start is dropped
 
+    def test_settings_changed_after_start_reach_new_sessions_and_the_bridge(self):
+        # T3 Code / Zed keep the agent running for hours; `agy-at-home model …` or `browser use …`
+        # from a terminal must still apply without restarting it.
+        conf = self.tmp / "config"
+        conf.write_text("AGY_AT_HOME_MODEL=deep\nAGY_AT_HOME_TEST_SETTING=old\n")
+        a = self.start(AGY_AT_HOME_CONFIG=str(conf))
+        first = a.rpc("session/new", {"cwd": str(self.tmp / "a")})["result"]
+        self.assertEqual(first["models"]["currentModelId"], "deep")
+        conf.write_text("AGY_AT_HOME_MODEL=fast\nAGY_AT_HOME_TEST_SETTING=new\n")
+        second = a.rpc("session/new", {"cwd": str(self.tmp / "b")})["result"]
+        self.assertEqual(second["models"]["currentModelId"], "fast")
+        self.assertEqual(second["models"]["availableModels"][0]["modelId"], "best")
+        res = a.rpc("session/prompt", {"sessionId": second["sessionId"], "prompt": [{"type": "text", "text": "hi"}]})
+        a.close()
+        self.assertEqual(res["result"]["stopReason"], "end_turn")
+        thoughts = a.text("agent_thought_chunk")
+        self.assertIn("--model fast", thoughts)
+        self.assertIn("passed through: new", thoughts)
+
+    def test_default_model_is_best(self):
+        a = self.start()
+        res = a.rpc("session/new", {"cwd": str(self.tmp / "a")})["result"]
+        a.close()
+        self.assertEqual(res["models"]["currentModelId"], "best")
+
     def test_follow_up_resumes_in_new_process(self):
         a = self.start()
         sid = a.rpc("session/new", {"cwd": str(self.tmp / "a")})["result"]["sessionId"]

@@ -38,7 +38,7 @@ You need:
 ### Plans
 
 - **Paid Google AI plan:** gives you `deep` ("Deeper analysis"), `fast` ("Everyday help"), `auto`, and **Task mode** (the default). `code` ("Code & complex work") only works on plans that include it; `agy-at-home bridge --probe` shows what your account has.
-- **Free Google account (no paid plan):** only **Auto** mode is available and there is no Task mode. AGY at Home still works with `-m auto`. `agy-at-home setup` detects this automatically and saves `AGY_AT_HOME_MODEL=auto` in `~/.config/agy-at-home/config`.
+- **Free Google account (no paid plan):** only **Auto** mode is available and there is no Task mode. AGY at Home still works: the default model, `best`, checks the account at the start of every chat and uses Auto when there's no paid plan (Neon when there is).
 
 ## Guided setup (recommended)
 
@@ -64,7 +64,7 @@ Press Enter to accept each default. On a fresh run, **`agy-at-home setup`** prin
    Typing `c` lets you pick sandboxed mode or another tunnel (Cloudflare named tunnel, ngrok static domain, custom reverse proxy, or a temporary Cloudflare quick tunnel). For Tailscale, setup asks once before running any root steps (`install Tailscale`, `start tailscaled`, `let <user> manage Tailscale without sudo`), runs `tailscale up` (streaming any login URL), and enables Funnel on an unused HTTPS port (`443`, `8443`, or `10000`) without touching other services.
 3. **MCP server** (`server`) — re-checks the port (updating the tunnel automatically if it changed), runs `server/install.sh` (resetting any failed state first), verifies local and public `/health`, and offers `loginctl enable-linger` via `sudo`.
 4. **Google sign-in** (`sign_in`) — opens `https://gemini.google.com` in the bridge browser. On headless machines, setup starts a virtual display (`agy-at-home-display.service`, Xvfb on `:99`), saves `AGY_AT_HOME_DISPLAY=:99` in `~/.config/agy-at-home/config`, and prints `x11vnc` + SSH tunnel instructions so you can view it. If already signed in, asks `Signed in as you@gmail.com. Use this account? [Y/n]`; otherwise waits for you to sign in, detects the account, probes it, and saves `AGY_AT_HOME_ACCOUNT`.
-5. **Plan check** (`plan`) — reuses the account probe to check available modes and Task mode, and saves `AGY_AT_HOME_MODEL` (`deep` or `auto`).
+5. **Plan check** (`plan`) — reuses the account probe to check available modes and Task mode, and saves `AGY_AT_HOME_MODEL=best` (Neon on a paid plan, Auto otherwise, checked every chat).
 6. **Connect Gemini (your part)** (`connector`) — opens `<url_prefix>/customize/connectors` in the bridge browser, copies `<public-url>/mcp` to the clipboard, and prints the six screens and your passphrase:
    1. Click **+** (Create custom app) at the top right
    2. **MCP Server URL:** `https://<your-host>/mcp` (copied to the clipboard), then **Next**
@@ -132,8 +132,8 @@ Use `agy-at-home browser` (or `agy-at-home config`) to list, switch, or reset th
 
 ```bash
 agy-at-home browser list
-agy-at-home browser use brave-browser          # or a full path like /usr/bin/vivaldi
-agy-at-home browser restart                    # if the bridge browser is already running
+agy-at-home browser use brave-browser          # or a full path like /usr/bin/vivaldi; restarts the bridge browser
+agy-at-home browser open                       # sign in to Gemini again if the new browser shows you signed out
 agy-at-home browser reset                      # back to auto-detect
 ```
 
@@ -190,7 +190,7 @@ Logs to check:
 | Account mismatch error | Signed-in account does not match `AGY_AT_HOME_ACCOUNT` | Sign in to the right account or run `agy-at-home setup --from sign_in` |
 | Web app shows a sign-in page | Profile was never signed in, or Google session expired | Run `agy-at-home setup --from sign_in` |
 | Exit 3 (no tools) | Connector not attached, server unreachable, or tool-call quota reached | Check `@AGY` appears in a chat and matches `AGY_AT_HOME_CONNECTOR`; run `agy-at-home doctor`; otherwise wait for quota reset |
-| Exit 5 (model unavailable) | Requested model is not available on this Google account's plan | Use `-m auto` or set `AGY_AT_HOME_MODEL=auto` in `~/.config/agy-at-home/config` |
+| Exit 5 (model unavailable) | Requested model is not available on this Google account's plan | Use `-m best` (Neon on a paid plan, Auto otherwise) or `-m auto`, or run `agy-at-home model best` |
 | Exit 6 (connector missing) | Connector name not found in Gemini's `@` menu | Run `agy-at-home setup --from connector` or update `AGY_AT_HOME_CONNECTOR` |
 | Exit 7 (usage limit) | Gemini usage quota reached for this account/model | Wait for quota reset or try another model (`-m fast` or `-m auto`) |
 | Exit 8 (server or tunnel down) | Local MCP server or public tunnel is unreachable | Run `agy-at-home server status` and `agy-at-home doctor` |

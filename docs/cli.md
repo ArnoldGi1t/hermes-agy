@@ -124,7 +124,7 @@ Asks Gemini a question about a folder on this machine. The final answer goes to 
 **Options:**
 
 - `-C DIR`: project folder (default: current directory).
-- `-m`, `--model deep|fast|auto|code`: model to use (default: `AGY_AT_HOME_MODEL` or `deep`).
+- `-m`, `--model best|deep|fast|auto|code`: model to use (default: `AGY_AT_HOME_MODEL` or `best`: Neon on a paid plan, Auto otherwise).
 - `-c`, `--continue`: continue the last `ask` session for this folder.
 - `--chat`: turn off Task mode (Task mode is on by default).
 - `--window MIN`: keep one chat open for `MIN` minutes (default: `0`).
@@ -176,7 +176,7 @@ agy-at-home bridge --probe [--account EMAIL]
 
 Runs the low-level browser bridge (`agy_at_home/bridge.py`) directly.
 
-**Options:** `-C DIR`, `--model deep|fast|code|auto`, `--task`, `--new`, `--window MIN`, `--timeout SEC`, `--account EMAIL`, `--probe`, `--print-prompt`, `--inbox-only`.
+**Options:** `-C DIR`, `--model best|deep|fast|code|auto`, `--task`, `--new`, `--window MIN`, `--timeout SEC`, `--account EMAIL`, `--probe`, `--print-prompt`, `--inbox-only`.
 
 **Examples:**
 
@@ -235,9 +235,9 @@ agy-at-home browser [show|list|use|reset|open|restart|stop]
 
 Inspects and controls the Chromium-based browser used by the bridge.
 
-- `browser` / `browser show`: shows which browser will be used and why (`configured`, `auto-detected`, or `attached on port N`), profile directory, CDP port, and whether it is running.
+- `browser` / `browser show`: shows the browser that is actually running (read from the process, since Brave and others report themselves as "Chrome"), the configured one if it differs, the profile directory, CDP port, and whether it is running.
 - `browser list`: lists installed Chromium-based browsers on `PATH` and marks the one in use.
-- `browser use NAME|PATH`: validates the executable exists and saves `AGY_AT_HOME_BROWSER`. Warns if the bridge browser is currently running (run `browser restart` to switch).
+- `browser use NAME|PATH [--no-restart]`: checks the executable exists, saves `AGY_AT_HOME_BROWSER`, and restarts the bridge browser with it. It doesn't restart while a chat is running (run `browser restart` afterwards), with `--no-restart`, or when the browser on the port wasn't started by AGY at Home. Running agents (T3 Code, Zed) use the new browser from their next chat. A new browser can't read the old one's saved Google login, so you may need `browser open` to sign in again.
 - `browser reset`: removes `AGY_AT_HOME_BROWSER` (returns to auto-detect).
 - `browser open [URL]`: starts the bridge browser if needed and opens `URL` (default `https://gemini.google.com`) in a new tab, e.g. to sign in again.
 - `browser stop`: stops only the browser started by AGY at Home (matching its profile directory and CDP port). Refuses to kill a browser it did not start (externally attached).
@@ -284,10 +284,12 @@ agy-at-home account reset
 ### `model`
 
 ```bash
-agy-at-home model [deep|fast|auto|code]
+agy-at-home model [best|deep|fast|auto|code]
 ```
 
 Shows or sets the default Gemini model (`AGY_AT_HOME_MODEL`) for `ask` and `acp`. Without arguments, shows the current model and all allowed values.
+
+`best` is the default. At the start of every chat the bridge reads which Google account is signed in and tries Neon ("Deeper analysis"). If Gemini asks to upgrade, it uses Auto and remembers that account as free for 6 hours (in `~/.cache/agy-at-home/accounts.json`), then tries Neon again. So signing out of a Pro account and into a free one, or a plan running out, needs no change. `deep` always means Neon and fails with exit 5 on an account without a paid plan. Running agents pick up a change from their next new session.
 
 **Examples:**
 

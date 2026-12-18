@@ -198,7 +198,7 @@ class ConfigCLITest(unittest.TestCase):
 
             rc, out, err = self._run_config("list")
             self.assertEqual(rc, 0, err)
-            self.assertIn("AGY_AT_HOME_MODEL=deep  (default)", out)
+            self.assertIn("AGY_AT_HOME_MODEL=best  (default)", out)
             self.assertIn("AGY_AT_HOME_CDP_PORT=9226  (default)", out)
 
             rc, out, err = self._run_config("get", "AGY_AT_HOME_BROWSER")
@@ -229,7 +229,7 @@ class ConfigCLITest(unittest.TestCase):
             self.assertEqual(rc, 0, err)
             self.assertIn("AGY_AT_HOME_BROWSER=/usr/bin/vivaldi  (config)", out)
             self.assertIn("AGY_AT_HOME_CDP_PORT=9333  (config)", out)
-            self.assertIn("AGY_AT_HOME_MODEL=deep  (default)", out)
+            self.assertIn("AGY_AT_HOME_MODEL=best  (default)", out)
             self.assertNotIn("UNRELATED_KEY", out)
 
     def test_invalid_keys_and_values_rejected(self) -> None:
@@ -274,3 +274,32 @@ class SetConfigDuplicatesTest(unittest.TestCase):
             cfg.set_config_value("AGY_AT_HOME_MODEL", "auto", path=p, update_env=False)
             self.assertEqual(p.read_text(), "# c\nAGY_AT_HOME_MODEL=auto\nOTHER=1\n")
             self.assertEqual(cfg.read_env_file(p)["AGY_AT_HOME_MODEL"], "auto")
+
+
+class ChildEnvTest(unittest.TestCase):
+    """A long-running ACP agent must hand settings changed after it started to each bridge run."""
+
+    def test_config_changes_reach_child_env_but_real_env_wins(self):
+        with tempfile.TemporaryDirectory() as d:
+            conf = Path(d) / "config"
+            conf.write_text("AGY_AT_HOME_BROWSER=chromium\nAGY_AT_HOME_MODEL=deep\n")
+            env = {k: v for k, v in os.environ.items() if not k.startswith("AGY_AT_HOME_")}
+            env["AGY_AT_HOME_CONNECTOR"] = "From Env"       # set by the user's shell: always wins
+            with mock.patch.object(config, "CONFIG", conf), \
+                    mock.patch.dict(os.environ, env, clear=True), \
+                    mock.patch.object(config, "_FROM_FILE", {}):
+                # what the agent loaded at startup
+                for k, v in config.read_env_file(conf).items():
+                    os.environ[k] = v
+                    config._FROM_FILE[k] = v
+                # later, from another terminal: `agy-at-home browser use brave-browser`, `model best`
+                conf.write_text("AGY_AT_HOME_BROWSER=brave-browser\nAGY_AT_HOME_MODEL=best\n"
+                                "AGY_AT_HOME_CONNECTOR=From File\n")
+                child = config.child_env()
+                self.assertEqual(child["AGY_AT_HOME_BROWSER"], "brave-browser")
+                self.assertEqual(child["AGY_AT_HOME_CONNECTOR"], "From Env")
+                self.assertEqual(config.current_default_model(), "best")
+                # `browser reset` removes the line: the child goes back to auto-detect
+                conf.write_text("AGY_AT_HOME_MODEL=bogus\n")
+                self.assertNotIn("AGY_AT_HOME_BROWSER", config.child_env())
+                self.assertEqual(config.current_default_model(), "best")

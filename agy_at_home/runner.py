@@ -94,12 +94,12 @@ class Session:
         try:
             data = json.loads((config.SESS_DIR / f"{sid}.json").read_text())
         except (OSError, ValueError):
-            data = {"cwd": cwd, "model": config.DEFAULT_MODEL, "started": True}  # loaded => it ran before
+            data = {"cwd": cwd, "model": config.current_default_model(), "started": True}  # loaded => it ran before
         resolved_cwd = cwd or data.get("cwd") or os.getcwd()
         return cls(
             id=sid,
             cwd=resolved_cwd,
-            model=data.get("model") or config.DEFAULT_MODEL,
+            model=data.get("model") or config.current_default_model(),
             started=bool(data.get("started", False)),
             chat=data.get("chat"),
             qids=data.get("qids") or [],
@@ -308,6 +308,7 @@ async def _run(
         stderr=asyncio.subprocess.PIPE,
         start_new_session=True,
         cwd=session.cwd,
+        env=config.child_env(),     # settings changed since the client started us apply to this run
     )
     session.proc = proc
     session.cancelled = False

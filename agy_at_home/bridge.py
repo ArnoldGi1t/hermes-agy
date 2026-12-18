@@ -1,7 +1,7 @@
 #!/usr/bin/python3 -I
 """agy-at-home bridge: hand a question or task about a folder on this computer to the Gemini web app.
 
-  agy-at-home bridge [-C DIR] [--model deep|fast|code|auto] [--task] [--new] [--window MIN]
+  agy-at-home bridge [-C DIR] [--model best|deep|fast|code|auto] [--task] [--new] [--window MIN]
                      [--timeout SEC] [--account EMAIL] [--print-prompt] "question"
   agy-at-home bridge --probe [--account EMAIL]
   (--window 0 = one-shot: the model hands in one answer and stops, no follow-up loop)
@@ -671,14 +671,28 @@ def _warn_if_mode_switched(br: Browser, model: str) -> None:
         pass
 
 
+_SIGNED_OUT_JS = ('location.hostname === "accounts.google.com" || '
+                  '[...document.querySelectorAll("a,button")].some(e => /^sign in$/i.test((e.innerText || "").trim()))')
+
+
+class SignedOutError(BridgeError):
+    exit_code = 1
+
+
 def check_account(br: Browser, account: str) -> str:
+    """Return the email of the Google account the Gemini page shows. Read on every new chat, so a
+    switch to another account (or a sign-out) is noticed right away."""
     js = ('[...document.querySelectorAll("a[aria-label^=\\"Google Account\\"]")]'
           '.map(a=>a.getAttribute("aria-label")).join(" ")')
     shown = ""
-    for _ in range(10):        # the account chip renders a moment after the editor
+    for i in range(10):        # the account chip renders a moment after the editor
         shown = br.eval(js) or ""
         if shown:
             break
+        if i >= 2 and br.eval(_SIGNED_OUT_JS):
+            raise SignedOutError(
+                "No Google account is signed in to the bridge browser. Run `agy-at-home browser open`, "
+                "sign in at gemini.google.com, then try again.")
         time.sleep(1)
     email_m = re.search(r"[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}", shown)
     shown_email = email_m.group(0) if email_m else shown.strip()
@@ -686,8 +700,13 @@ def check_account(br: Browser, account: str) -> str:
         log(f"account: {shown.strip() or 'unknown'} (set AGY_AT_HOME_ACCOUNT to pin one)")
         return shown_email
     if account.lower() not in shown.lower():
-        raise RuntimeError(f"Opened as {shown.strip() or 'an unknown account'!r}, not {account}. "
-                           f"Sign {account} in to the bridge browser (profile: {profile_dir()}) or change --account.")
+        if shown_email:
+            raise RuntimeError(
+                f"The bridge browser is signed in as {shown_email}, but AGY at Home is set to use {account} "
+                f"(AGY_AT_HOME_ACCOUNT). To use {shown_email}, run: agy-at-home account use {shown_email}  "
+                f"To keep {account}, run `agy-at-home browser open` and sign it in again.")
+        raise RuntimeError(f"Couldn't see which Google account Gemini opened (expected {account}). "
+                           "Run `agy-at-home browser open` and check that it's signed in.")
     return shown_email or account
 
 
@@ -739,7 +758,8 @@ def _env_seconds(name: str, default: int) -> int:
 PAGE_LOAD_WAIT = _env_seconds("AGY_AT_HOME_PAGE_WAIT", 60)
 TASK_TOGGLE_WAIT = _env_seconds("AGY_AT_HOME_TASK_WAIT", 30)
 TASK_TOGGLE_KNOWN_ABSENT_WAIT = 3     # accounts we've already seen without Task mode
-TASK_MODE_CACHE = CACHE_DIR / "task-mode.json"
+ACCOUNT_CACHE = CACHE_DIR / "accounts.json"    # what we've learned about each Google account
+FREE_PLAN_RECHECK = 6 * 3600          # how long "no paid plan" is trusted before Neon is tried again
 
 
 def wait_page_loaded(br: Browser, timeout_s: int | None = None) -> bool:
@@ -754,30 +774,56 @@ def wait_page_loaded(br: Browser, timeout_s: int | None = None) -> bool:
         return False
 
 
-def _task_mode_known(account: str) -> bool | None:
+def _account_cache() -> dict:
     try:
-        data = json.loads(TASK_MODE_CACHE.read_text())
-        value = data.get((account or "default").lower())
-        return value if isinstance(value, bool) else None
-    except (OSError, ValueError, AttributeError):
-        return None
+        data = json.loads(ACCOUNT_CACHE.read_text())
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _account_info(account: str) -> dict:
+    info = _account_cache().get((account or "default").lower())
+    return info if isinstance(info, dict) else {}
+
+
+def _update_account_info(account: str, **values) -> None:
+    """Best effort: the cache only saves time, so a failed write is ignored."""
+    try:
+        data = _account_cache()
+        key = (account or "default").lower()
+        entry = data.get(key) if isinstance(data.get(key), dict) else {}
+        entry.update(values)
+        data[key] = entry
+        ACCOUNT_CACHE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = ACCOUNT_CACHE.with_name(f"{ACCOUNT_CACHE.name}.{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(data, indent=1))
+        tmp.replace(ACCOUNT_CACHE)
+    except OSError:
+        pass
+
+
+def _task_mode_known(account: str) -> bool | None:
+    value = _account_info(account).get("task_mode")
+    return value if isinstance(value, bool) else None
 
 
 def _remember_task_mode(account: str, has_task: bool) -> None:
-    try:
-        try:
-            data = json.loads(TASK_MODE_CACHE.read_text())
-            if not isinstance(data, dict):
-                data = {}
-        except (OSError, ValueError):
-            data = {}
-        data[(account or "default").lower()] = has_task
-        TASK_MODE_CACHE.parent.mkdir(parents=True, exist_ok=True)
-        tmp = TASK_MODE_CACHE.with_name(TASK_MODE_CACHE.name + ".tmp")
-        tmp.write_text(json.dumps(data, indent=1))
-        tmp.replace(TASK_MODE_CACHE)
-    except OSError:
-        pass
+    _update_account_info(account, task_mode=has_task)
+
+
+def remember_plan(account: str, paid: bool) -> None:
+    """Record whether `account` has a paid Gemini plan (setup calls this after its probe)."""
+    _update_account_info(account, plan="paid" if paid else "free", plan_checked=int(time.time()))
+
+
+def known_plan(account: str) -> str | None:
+    """"paid", "free", or None if we haven't seen this account or the "free" answer is old."""
+    info = _account_info(account)
+    plan = info.get("plan")
+    if plan == "free" and time.time() - float(info.get("plan_checked") or 0) > FREE_PLAN_RECHECK:
+        return None
+    return plan if plan in ("paid", "free") else None
 
 
 def find_task_toggle(br: Browser, account: str = "", wait_s: int | None = None) -> str | None:
@@ -798,18 +844,46 @@ def find_task_toggle(br: Browser, account: str = "", wait_s: int | None = None) 
     return None
 
 
+def select_best_mode(br: Browser, account: str) -> str:
+    """Model "best": Neon (Deeper analysis) on a paid plan, Auto otherwise. Tested at the start of each
+    chat against the account that's signed in now, so a switch to another account (or a plan that
+    ran out) is handled without changing any setting. Returns the picker's label."""
+    who = account or "this account"
+    plan = known_plan(account)
+    if plan != "free":
+        ok, current, asked_upgrade = _select_mode(br, MODELS["deep"])
+        if ok:
+            if plan != "paid":
+                remember_plan(account, True)
+            log(f"model: {current}")
+            return current
+        # A paid account whose picker just didn't switch keeps its record; an upgrade prompt is proof.
+        if asked_upgrade or plan is None:
+            remember_plan(account, False)
+        why = "Gemini asks to upgrade" if asked_upgrade else f'the mode stayed on "{current or "unknown"}"'
+        log(f"{who} can't use Neon ({why}); using Auto")
+    ok, current, _ = _select_mode(br, MODELS["auto"])
+    if not ok:
+        raise PlanError(f'Couldn\'t switch Gemini to Auto (the mode is "{current or "unknown"}").')
+    log(f"model: {current}" + (f" ({who} has no paid plan)" if plan == "free" else ""))
+    return current
+
+
 def start_chat(br: Browser, project: Path, qid: str, question: str, window: int, model: str | None,
                task: bool = False, account: str = ACCOUNT, connector: str | None = None) -> str:
     connector = connector or CONNECTOR
     ensure_browser()
     br.run("tab", "close", check=False)            # the previous session's tab, if any
     br.run("tab", "new", chat_url(account))
-    br.wait_fn('!!document.querySelector(".ql-editor")', 30000)
+    br.wait_fn('!!document.querySelector(".ql-editor") || location.hostname === "accounts.google.com"', 30000)
     wait_page_loaded(br)
     shown_email = check_account(br, account)
     if account:
         log(f"account: {account}")
-    if model:
+    global _PICKED_LABEL
+    if model == "best":
+        _PICKED_LABEL = select_best_mode(br, shown_email or account)
+    elif model:
         resolved = _MODEL_ALIASES.get(model, model)
         want = MODELS[resolved]
         alias = model if model in _MODEL_ALIASES else None
@@ -817,15 +891,14 @@ def start_chat(br: Browser, project: Path, qid: str, question: str, window: int,
         if asked_upgrade:
             raise PlanError(
                 f'This Google account can\'t use "{want}": Gemini asks to upgrade. '
-                'Use -m auto (accounts without a paid plan only get Auto), or sign in with another account.'
+                'Use -m best (Neon when the account has a paid plan, Auto otherwise) or -m auto, or sign in with another account.'
             )
         if not ok:
             raise PlanError(
                 f'This Google account can\'t use "{want}": mode stayed on "{current or "unknown"}". '
-                'Use -m auto (accounts without a paid plan only get Auto), or sign in with another account.'
+                'Use -m best (Neon when the account has a paid plan, Auto otherwise) or -m auto, or sign in with another account.'
             )
         log(f"model: {current}")
-        global _PICKED_LABEL
         _PICKED_LABEL = current
     if task:   # Task mode (the Chat/Task switch under the prompt box)
         task_btn = find_task_toggle(br, shown_email or account)
@@ -883,7 +956,7 @@ def probe_account(account: str | None = None, connector: str | None = None) -> d
     br = Browser(session="agyh-probe")
     br.run("tab", "new", chat_url(account))
     try:
-        br.wait_fn('!!document.querySelector(".ql-editor")', 30000)
+        br.wait_fn('!!document.querySelector(".ql-editor") || location.hostname === "accounts.google.com"', 30000)
         wait_page_loaded(br)
         shown_account = check_account(br, account)
         url = br.run("get", "url", check=False)
@@ -941,8 +1014,9 @@ def _main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("question", nargs="*")
     ap.add_argument("-C", "--project", default=".", help="project folder (default: current directory)")
-    ap.add_argument("--model", choices=[*MODELS, *_MODEL_ALIASES], metavar="deep|fast|code|auto",
-                    help="model for a new chat: deep, fast, code, or auto (default: whatever the UI has selected)")
+    ap.add_argument("--model", choices=["best", *MODELS, *_MODEL_ALIASES], metavar="best|deep|fast|code|auto",
+                    help="model for a new chat: best (Deeper analysis on a paid plan, Auto otherwise), deep, fast, code, "
+                         "or auto (default: whatever the UI has selected)")
     ap.add_argument("--new", action="store_true", help="always start a new chat")
     ap.add_argument("--inbox-only", action="store_true",
                     help="never touch the browser: queue for the open session, fail (exit 4) if there is none")

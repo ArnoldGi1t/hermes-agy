@@ -12,6 +12,7 @@ from agy_at_home.runner import Session, Sink, valid_sid
 
 DEFAULT_MODEL = config.DEFAULT_MODEL
 MODELS = [
+    {"modelId": "best", "name": "Best available (Neon on a paid plan, Auto otherwise)"},
     {"modelId": "deep", "name": "Deeper analysis"},
     {"modelId": "code", "name": "Code & complex work"},
     {"modelId": "fast", "name": "Fast"},
@@ -172,12 +173,13 @@ async def handle(msg: dict) -> None:
             await reply({})
         elif method == "session/new":
             sid = "agyh-" + uuid.uuid4().hex[:12]
-            s = Session(id=sid, cwd=p.get("cwd") or os.getcwd(), model=DEFAULT_MODEL, started=False)
+            model = config.current_default_model()     # the config as it is now, not when the client started us
+            s = Session(id=sid, cwd=p.get("cwd") or os.getcwd(), model=model, started=False)
             sessions[sid] = s
             s.save()
             await reply({
                 "sessionId": sid,
-                "models": {"currentModelId": DEFAULT_MODEL, "availableModels": MODELS},
+                "models": {"currentModelId": model, "availableModels": MODELS},
             })
         elif method in ("session/load", "session/resume", "unstable_resumeSession"):
             s = Session.load(p.get("sessionId"), p.get("cwd"))

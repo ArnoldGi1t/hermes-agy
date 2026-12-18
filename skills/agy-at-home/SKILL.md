@@ -52,7 +52,7 @@ agy-at-home ask -q -c "follow-up question"      # continue the last session in t
 - The answer goes to stdout. `-q` hides progress lines.
 - Answers can take several minutes; allow up to 60 minutes for big tasks.
 - Gemini can change files in the folder. Ask for changes only when the user wants them, then check `git diff`.
-- `-m fast` is quicker. `-m auto` is the only model on Google accounts without a paid plan.
+- The default model, `best`, uses Neon when the signed-in Google account has a paid plan and Auto when it doesn't, so you rarely need `-m`. `-m fast` is quicker.
 
 `ask` exit codes:
 
@@ -61,7 +61,7 @@ agy-at-home ask -q -c "follow-up question"      # continue the last session in t
 | 0 | answered |
 | 1 | timeout, browser error or account mismatch |
 | 3 | Gemini had no tools; run `agy-at-home doctor` |
-| 5 | model not on this account's plan; use `-m auto` |
+| 5 | model not on this account's plan; drop `-m` (the default `best` adapts) or use `-m auto` |
 | 6 | connector missing in Gemini; run `agy-at-home connector` and show the user the steps |
 | 7 | usage limit reached; tell the user and stop |
 | 8 | server or tunnel down; run `agy-at-home tunnel up`, then `agy-at-home server restart` |

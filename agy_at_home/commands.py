@@ -207,6 +207,37 @@ def _tunnel_info() -> dict[str, Any]:
     return info
 
 
+def _running_browser_exe(pids: list[int]) -> str | None:
+    """The executable the running bridge browser was started from (Brave reports itself as
+    "Chrome" over CDP, so the process is the only reliable way to tell)."""
+    for pid in pids:
+        try:
+            return os.path.realpath(f"/proc/{pid}/exe")
+        except OSError:
+            continue
+    return None
+
+
+def _chats_running() -> int:
+    """How many bridge runs (ACP turns, `ask`) are in progress right now."""
+    count = 0
+    try:
+        markers = list(config.ACTIVE_DIR.glob("*"))
+    except OSError:
+        return 0
+    for marker in markers:
+        pid = marker.name.split("-", 1)[0]
+        if pid.isdigit():
+            try:
+                os.kill(int(pid), 0)
+            except ProcessLookupError:
+                continue
+            except PermissionError:
+                pass
+            count += 1
+    return count
+
+
 def _browser_info() -> dict[str, Any]:
     from agy_at_home import bridge
 
@@ -242,6 +273,7 @@ def _browser_info() -> dict[str, Any]:
         "cdp_port": port,
         "profile": str(profile),
         "pids": pids,
+        "running_exe": _running_browser_exe(pids),
     }
 
 
@@ -311,6 +343,7 @@ def cmd_status(argv: list[str]) -> int:
             "profile": browser["profile"],
             "running": browser["running"],
             "attached": browser["attached"],
+            "running_exe": browser.get("running_exe"),
         },
         "account": acct or None,
         "model": model,
@@ -336,8 +369,11 @@ def cmd_status(argv: list[str]) -> int:
         if browser["attached"]:
             br_str = f"attached on port {browser['cdp_port']} ({browser['cdp_browser']}) — running"
         else:
-            br_label = browser["binary"] or browser["cdp_browser"] or "browser"
-            br_str = f"{br_label} ({browser['source']}, port {browser['cdp_port']}) — running"
+            br_label = browser.get("running_exe") or browser["binary"] or browser["cdp_browser"] or "browser"
+            br_str = f"{br_label} (port {browser['cdp_port']}) — running"
+            want = os.path.realpath(browser["binary"]) if browser["binary"] else None
+            if browser.get("running_exe") and want and want != browser.get("running_exe"):
+                br_str += f"; set to {browser['binary']}, run `agy-at-home browser restart` to switch"
     elif browser["binary"]:
         br_str = f"{browser['binary']} ({browser['source']}, port {browser['cdp_port']}) — not running"
     else:
@@ -410,11 +446,55 @@ def _stop_bridge_browser() -> int:
     return 1
 
 
+def _switch_running_browser(binary: str, restart: bool = True) -> int:
+    """After `browser use`/`reset`: make the running bridge browser match the new setting.
+    A browser started by AGY at Home is restarted unless a chat is using it right now."""
+    from agy_at_home import bridge
+
+    port = _cdp_port()
+    running, label = _cdp_info(port)
+    if not running:
+        print("The bridge browser isn't running; the next chat starts it with this browser.")
+        return 0
+    pids = _find_bridge_browser_pids(bridge.profile_dir(), port)
+    if not pids:
+        print(f"Port {port} belongs to a browser AGY at Home didn't start ({label or 'unknown'}), so it keeps "
+              "being used. Close it to switch.", file=sys.stderr)
+        return 0
+    current = _running_browser_exe(pids)
+    if current and current == os.path.realpath(binary):
+        print("The running bridge browser already is this browser.")
+        return 0
+    if not restart:
+        print("The running bridge browser keeps going until you run: agy-at-home browser restart")
+        return 0
+    busy = _chats_running()
+    if busy:
+        print(f"{busy} chat(s) are using the bridge browser right now, so it wasn't restarted. "
+              "Run `agy-at-home browser restart` when they're done.", file=sys.stderr)
+        return 0
+    rc = _stop_bridge_browser()
+    if rc != 0:
+        return rc
+    try:
+        bridge.ensure_browser()
+    except Exception as e:
+        print(f"agy-at-home browser: couldn't start {binary}: {e}", file=sys.stderr)
+        return 1
+    print(f"Restarted the bridge browser with {binary}.")
+    print("Browsers can't read each other's saved logins, so if Gemini shows you signed out,")
+    print("run `agy-at-home browser open` and sign in again.")
+    return 0
+
+
 def cmd_browser(argv: list[str]) -> int:
     from agy_at_home import bridge
 
     sub = argv[0] if argv else "show"
     rest = argv[1:] if argv else []
+    no_restart = sub in ("use", "reset") and "--no-restart" in rest
+    if no_restart:
+        rest = [a for a in rest if a != "--no-restart"]
 
     if sub == "show":
         if rest:
@@ -423,6 +503,11 @@ def cmd_browser(argv: list[str]) -> int:
         info = _browser_info()
         if info["attached"]:
             print(f"Browser:  {info['cdp_browser']} (attached on port {info['cdp_port']})")
+        elif info["running_exe"]:
+            print(f"Browser:  {info['running_exe']} (running)")
+            want = os.path.realpath(info["binary"]) if info["binary"] else None
+            if want and want != info["running_exe"]:
+                print(f"Next:     {info['binary']} ({info['source']}); run `agy-at-home browser restart` to switch now")
         elif info["configured"] and not info["binary"]:
             print(f"Browser:  {info['configured']} (configured via AGY_AT_HOME_BROWSER — NOT FOUND)")
         elif info["binary"]:
@@ -458,7 +543,7 @@ def cmd_browser(argv: list[str]) -> int:
 
     if sub == "use":
         if len(rest) != 1:
-            print("usage: agy-at-home browser use NAME|PATH", file=sys.stderr)
+            print("usage: agy-at-home browser use NAME|PATH [--no-restart]", file=sys.stderr)
             return 2
         target = rest[0].strip()
         if not target or "\n" in target or "\r" in target:
@@ -470,17 +555,11 @@ def cmd_browser(argv: list[str]) -> int:
             return 1
         config.set_config_value("AGY_AT_HOME_BROWSER", target)
         print(f"Set AGY_AT_HOME_BROWSER={target} ({resolved})")
-        if _cdp_info()[0]:
-            print(
-                "Note: the bridge browser is currently running and will keep using the previous binary "
-                "until you run: agy-at-home browser restart",
-                file=sys.stderr,
-            )
-        return 0
+        return _switch_running_browser(resolved, restart=not no_restart)
 
     if sub == "reset":
         if rest:
-            print("usage: agy-at-home browser reset", file=sys.stderr)
+            print("usage: agy-at-home browser reset [--no-restart]", file=sys.stderr)
             return 2
         config.unset_config_value("AGY_AT_HOME_BROWSER")
         detected = bridge.browser_binary()
@@ -488,9 +567,8 @@ def cmd_browser(argv: list[str]) -> int:
             print(f"Cleared AGY_AT_HOME_BROWSER (back to auto-detect: {detected}).")
         else:
             print("Cleared AGY_AT_HOME_BROWSER (back to auto-detect; no browser found on PATH).")
-        if _cdp_info()[0]:
-            print("Note: run `agy-at-home browser restart` if you want the running browser to switch.", file=sys.stderr)
-        return 0
+            return 0
+        return _switch_running_browser(detected, restart=not no_restart)
 
     if sub == "open":
         if len(rest) > 1:
@@ -616,6 +694,9 @@ def cmd_account(argv: list[str]) -> int:
 # ---------------------------------------------------------------- model
 
 
+_MODEL_LABELS = {"best": "Neon on a paid plan, Auto otherwise; checked every chat"}
+
+
 def cmd_model(argv: list[str]) -> int:
     from agy_at_home import bridge
 
@@ -623,9 +704,14 @@ def cmd_model(argv: list[str]) -> int:
     if not argv:
         current, src = _effective_setting("AGY_AT_HOME_MODEL", config.DEFAULT_MODEL)
         print(f"Current model: {current} ({src})")
+        if current == "best":
+            acct = (os.environ.get("AGY_AT_HOME_ACCOUNT") or "").strip()
+            plan = bridge.known_plan(acct) if acct else None
+            if plan:
+                print(f"  {acct}: {'paid plan, so Neon' if plan == 'paid' else 'no paid plan, so Auto'}")
         print("Allowed values:")
         for m in allowed:
-            label = bridge.MODELS.get(m, "")
+            label = _MODEL_LABELS.get(m) or bridge.MODELS.get(m, "")
             mark = "*" if m == current else " "
             suffix = f"  ({label})" if label else ""
             print(f"  {mark} {m}{suffix}")
@@ -643,7 +729,7 @@ def cmd_model(argv: list[str]) -> int:
         )
         return 2
     config.set_config_value("AGY_AT_HOME_MODEL", choice)
-    label = bridge.MODELS.get(choice, "")
+    label = _MODEL_LABELS.get(choice) or bridge.MODELS.get(choice, "")
     suffix = f" ({label})" if label else ""
     print(f"Set AGY_AT_HOME_MODEL={choice}{suffix}")
     return 0
@@ -1081,7 +1167,7 @@ _COMPLETION_SUBCOMMANDS: dict[str, tuple[str, ...]] = {
     "acp": (),
     "bridge": ("-C", "--model", "--task", "--new", "--window", "--timeout", "--account", "--probe", "--print-prompt", "--inbox-only"),
     "config": ("t3", "zed", "all", "set", "get", "unset", "list", "path", "edit"),
-    "browser": ("show", "list", "use", "reset", "open", "restart", "stop"),
+    "browser": ("show", "list", "use", "reset", "open", "restart", "stop", "--no-restart"),
     "account": ("show", "use", "reset"),
     "model": config.VALID_MODELS,
     "connector": ("show", "name"),

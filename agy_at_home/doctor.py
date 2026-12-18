@@ -377,7 +377,7 @@ def live_test(r: Report, bridge_ok: bool, timeout: int = 300) -> None:
         session = runner.Session(
             id="agyh-livecheck",
             cwd=d,
-            model="auto" if config.DEFAULT_MODEL == "auto" else "fast",   # accounts without a paid plan only get Auto
+            model="fast" if config.current_default_model() in ("deep", "fast", "code") else "auto",   # free plans only get Auto
             started=False,
             task=False,
             window="0",
