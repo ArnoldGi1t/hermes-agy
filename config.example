@@ -57,9 +57,11 @@
 
 # ---- Behaviour ------------------------------------------------------------------------------
 
-# Default model for `ask` and `acp` when -m is not given: deep, code, fast, or auto (default: deep).
+# Default model for `ask` and `acp` when -m is not given: best, deep, code, fast, or auto (default: best).
+# best = Neon (Deeper analysis) when the signed-in account has a paid plan, Auto when it doesn't,
+# checked at the start of every chat.
 # Accounts without a paid Google AI plan only have auto.
-#AGY_AT_HOME_MODEL=deep
+#AGY_AT_HOME_MODEL=best
 
 # Seconds to wait for an answer (default: 3600).
 #AGY_AT_HOME_TIMEOUT=3600

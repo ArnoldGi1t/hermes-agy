@@ -39,8 +39,11 @@ def read_env_file(path: Path) -> dict[str, str]:
 # The config file fills in whatever the environment doesn't set, and everything in it (bridge
 # settings too) is exported to child processes, so no wrapper script is needed. AGY_AT_HOME_PATH
 # is put in front of PATH: ACP clients started from a desktop launcher often have a short PATH.
+_FROM_FILE: dict[str, str] = {}      # what this process took from the config file at startup
 for _k, _v in read_env_file(CONFIG).items():
-    os.environ.setdefault(_k, _v)
+    if _k not in os.environ:
+        os.environ[_k] = _v
+        _FROM_FILE[_k] = _v
 if os.environ.get("AGY_AT_HOME_PATH"):
     os.environ["PATH"] = os.environ["AGY_AT_HOME_PATH"] + os.pathsep + os.environ.get("PATH", "")
 
@@ -52,9 +55,12 @@ AGENT_LOG = CACHE_DIR / "agent.log"
 
 TIMEOUT = os.environ.get("AGY_AT_HOME_TIMEOUT", "3600")
 WINDOW = os.environ.get("AGY_AT_HOME_WINDOW", "0")
-VALID_MODELS = ("deep", "fast", "auto", "code")
-_raw_model = os.environ.get("AGY_AT_HOME_MODEL", "deep").strip().lower()
-DEFAULT_MODEL = _raw_model if _raw_model in VALID_MODELS else "deep"
+# "best": Neon (Deeper analysis) when the signed-in account has a paid plan, Auto when it doesn't.
+# The bridge checks this at the start of every chat, so switching Google accounts just works.
+VALID_MODELS = ("best", "deep", "fast", "auto", "code")
+FALLBACK_MODEL = "best"
+_raw_model = os.environ.get("AGY_AT_HOME_MODEL", FALLBACK_MODEL).strip().lower()
+DEFAULT_MODEL = _raw_model if _raw_model in VALID_MODELS else FALLBACK_MODEL
 CDP_PORT = os.environ.get("AGY_AT_HOME_CDP_PORT", "9226")
 AGENT_BROWSER = shlex.split(os.environ.get("AGY_AT_HOME_AGENT_BROWSER", "agent-browser"))
 
@@ -159,8 +165,29 @@ def unset_config_value(key: str, path: Path | None = None, update_env: bool = Tr
         os.environ.pop(key, None)
         if key == "AGY_AT_HOME_MODEL":
             global DEFAULT_MODEL
-            DEFAULT_MODEL = "deep"
+            DEFAULT_MODEL = FALLBACK_MODEL
     return removed
+
+
+def child_env() -> dict[str, str]:
+    """The environment for a bridge run: os.environ, but with the config file read again.
+
+    An ACP client (T3 Code, Zed) keeps one agent process running for hours. Without this, settings
+    changed later with `agy-at-home browser use`, `account use`, `model` or `config set` wouldn't
+    reach it until it restarted. Values set in the real environment still win."""
+    env = dict(os.environ)
+    for key, value in _FROM_FILE.items():
+        if env.get(key) == value:          # came from the file at startup and wasn't changed since
+            env.pop(key)
+    for key, value in read_env_file(CONFIG).items():
+        env.setdefault(key, value)
+    return env
+
+
+def current_default_model() -> str:
+    """The default model as the config file says now (see child_env); "best" if unset or invalid."""
+    raw = child_env().get("AGY_AT_HOME_MODEL", FALLBACK_MODEL).strip().lower()
+    return raw if raw in VALID_MODELS else FALLBACK_MODEL
 
 
 DOCUMENTED_KEYS: tuple[tuple[str, str], ...] = (
@@ -180,7 +207,7 @@ DOCUMENTED_KEYS: tuple[tuple[str, str], ...] = (
     ("AGY_AT_HOME_BROWSER_ARGS", ""),
     ("AGY_AT_HOME_STRIP_PROXY", ""),
     ("AGY_AT_HOME_SKIP_SERVER_CHECK", ""),
-    ("AGY_AT_HOME_MODEL", "deep"),
+    ("AGY_AT_HOME_MODEL", "best"),
     ("AGY_AT_HOME_TIMEOUT", "3600"),
     ("AGY_AT_HOME_WINDOW", "0"),
     ("AGY_AT_HOME_PAGE_WAIT", "60"),

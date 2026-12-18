@@ -2331,17 +2331,48 @@ def run_plan(ctx: SetupContext) -> None:
     else:
         warn_line("Task mode: no")
 
-    if not modes.get("deep"):
-        print()
-        print("Accounts without a paid Google AI plan only get Auto mode and no Task mode.")
-        print("AGY at Home still works with `-m auto` — saving AGY_AT_HOME_MODEL=auto as your default.")
-        chosen_model = "auto"
+    paid = bool(modes.get("deep"))
+    try:
+        bridge.remember_plan(probe.get("account") or ctx.answers.get("account") or "", paid)
+    except Exception:
+        pass
+    print()
+    if paid:
+        print("This account has a paid plan, so chats will use Neon (Deeper analysis).")
     else:
-        chosen_model = "deep"
+        print("Accounts without a paid Google AI plan only get Auto mode and no Task mode,")
+        print("so chats on this account will use Auto.")
+    print("The default model is \"best\": every chat checks the signed-in account and uses Neon on a")
+    print("paid plan, Auto otherwise. If you switch Google accounts later, it adapts on its own.")
+    chosen_model = "best"
 
     ctx.answers["model"] = chosen_model
     config.set_config_value("AGY_AT_HOME_MODEL", chosen_model, path=ctx.config_path)
     ok_line(f"Saved AGY_AT_HOME_MODEL={chosen_model} in {ctx.config_path}")
+
+
+def migrate_model_default(config_path: Path | None = None, state_path: Path | None = None) -> bool:
+    """Up to 0.7, setup saved AGY_AT_HOME_MODEL=deep (paid plan) or auto (free) once, so a later switch
+    to another Google account broke chats. Turn that saved value into "best", once. A model the user
+    picked themselves (different from what setup saved, or set after this ran) is left alone."""
+    cfg = config_path or config_file_path()
+    try:
+        state = load_state(state_path)
+        saved = state["answers"].get("model")
+        if saved not in ("deep", "auto"):
+            return False
+        if config.read_env_file(cfg).get("AGY_AT_HOME_MODEL", "").strip().lower() != saved:
+            return False
+        config.set_config_value("AGY_AT_HOME_MODEL", "best", path=cfg, update_env=False)
+        if os.environ.get("AGY_AT_HOME_MODEL") == saved and config._FROM_FILE.get("AGY_AT_HOME_MODEL") == saved:
+            os.environ["AGY_AT_HOME_MODEL"] = "best"
+            config._FROM_FILE["AGY_AT_HOME_MODEL"] = "best"
+            config.DEFAULT_MODEL = "best"
+        state["answers"]["model"] = "best"
+        save_state(state, state_path)
+        return True
+    except (OSError, KeyError, TypeError, AttributeError):
+        return False
 
 
 # ---------------------------------------------------------------------------

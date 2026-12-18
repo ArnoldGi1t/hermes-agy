@@ -466,12 +466,13 @@ class SetupTest(unittest.TestCase):
         ctx = setup.SetupContext(state=state, state_path=self.state_path, config_path=self.config_path,
                                  ran_steps={"sign_in"})
         buf = io.StringIO()
-        with redirect_stdout(buf):
+        with redirect_stdout(buf), mock.patch.object(bridge, "ACCOUNT_CACHE", self.tmp / "accounts.json"):
             setup.run_plan(ctx)
-        self.assertEqual(ctx.answers["model"], "auto")
+            self.assertEqual(bridge.known_plan("user@example.com"), "free")
+        self.assertEqual(ctx.answers["model"], "best")
         saved = config.read_env_file(self.config_path)
-        self.assertEqual(saved.get("AGY_AT_HOME_MODEL"), "auto")
-        self.assertIn("-m auto", buf.getvalue())
+        self.assertEqual(saved.get("AGY_AT_HOME_MODEL"), "best")
+        self.assertIn("will use Auto", buf.getvalue())
 
     def test_plan_check_saves_deep_when_deep_available(self):
         state = {
@@ -491,11 +492,32 @@ class SetupTest(unittest.TestCase):
         }
         ctx = setup.SetupContext(state=state, state_path=self.state_path, config_path=self.config_path,
                                  ran_steps={"sign_in"})
-        with redirect_stdout(io.StringIO()):
+        buf = io.StringIO()
+        with redirect_stdout(buf), mock.patch.object(bridge, "ACCOUNT_CACHE", self.tmp / "accounts.json"):
             setup.run_plan(ctx)
-        self.assertEqual(ctx.answers["model"], "deep")
+            self.assertEqual(bridge.known_plan("pro@example.com"), "paid")
+        self.assertEqual(ctx.answers["model"], "best")
         saved = config.read_env_file(self.config_path)
-        self.assertEqual(saved.get("AGY_AT_HOME_MODEL"), "deep")
+        self.assertEqual(saved.get("AGY_AT_HOME_MODEL"), "best")
+        self.assertIn("will use Neon", buf.getvalue())
+
+    def test_migrate_model_default_turns_setup_choice_into_best_once(self):
+        for saved_by_setup in ("deep", "auto"):
+            setup.save_state({"done": [], "answers": {"model": saved_by_setup}, "completed": True}, self.state_path)
+            config.set_config_value("AGY_AT_HOME_MODEL", saved_by_setup, path=self.config_path, update_env=False)
+            self.assertTrue(setup.migrate_model_default(self.config_path, self.state_path))
+            self.assertEqual(config.read_env_file(self.config_path)["AGY_AT_HOME_MODEL"], "best")
+            self.assertEqual(setup.load_state(self.state_path)["answers"]["model"], "best")
+            # A model the user picks afterwards is left alone
+            config.set_config_value("AGY_AT_HOME_MODEL", saved_by_setup, path=self.config_path, update_env=False)
+            self.assertFalse(setup.migrate_model_default(self.config_path, self.state_path))
+            self.assertEqual(config.read_env_file(self.config_path)["AGY_AT_HOME_MODEL"], saved_by_setup)
+
+        # A user who changed the model away from setup's choice keeps it
+        setup.save_state({"done": [], "answers": {"model": "deep"}, "completed": True}, self.state_path)
+        config.set_config_value("AGY_AT_HOME_MODEL", "fast", path=self.config_path, update_env=False)
+        self.assertFalse(setup.migrate_model_default(self.config_path, self.state_path))
+        self.assertEqual(config.read_env_file(self.config_path)["AGY_AT_HOME_MODEL"], "fast")
 
     def test_renewed_token_for_an_existing_client_is_not_a_new_connection(self):
         oauth_file = self.state_dir / "oauth.json"
@@ -655,7 +677,7 @@ class SetupTest(unittest.TestCase):
         fake_br2.eval.return_value = "Google Account: Default (default@gmail.com)"
         with mock.patch.object(bridge, "ACCOUNT", "other@gmail.com"), \
              mock.patch.object(bridge, "ensure_browser"), \
-             mock.patch.object(bridge, "TASK_MODE_CACHE", self.tmp / "task-mode.json"), \
+             mock.patch.object(bridge, "ACCOUNT_CACHE", self.tmp / "accounts.json"), \
              mock.patch("time.sleep"), \
              mock.patch.object(bridge, "Browser", return_value=fake_br2):
             res = bridge.probe_account("", "AGY at Home")

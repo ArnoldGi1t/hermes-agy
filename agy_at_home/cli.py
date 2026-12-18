@@ -338,7 +338,8 @@ progress and tool call lines go to stderr. Piped stdin is appended to the questi
 
 Options:
   -C DIR                project folder (default: current directory)
-  -m, --model MODEL     model: deep, fast, auto, or code (default: AGY_AT_HOME_MODEL / deep)
+  -m, --model MODEL     model: best, deep, fast, auto, or code (default: AGY_AT_HOME_MODEL / best;
+                        best = Neon on a paid plan, Auto otherwise, checked every chat)
   -c, --continue        continue the last ask session for this folder
   --chat                turn off Task mode (Task mode is on by default)
   --window MIN          minutes to keep the chat open for follow-ups (default: 0)
@@ -448,8 +449,8 @@ Exit codes:
 HELP_BROWSER = """Usage:
   agy-at-home browser [show]
   agy-at-home browser list
-  agy-at-home browser use NAME|PATH
-  agy-at-home browser reset
+  agy-at-home browser use NAME|PATH [--no-restart]
+  agy-at-home browser reset [--no-restart]
   agy-at-home browser open [URL]
   agy-at-home browser restart
   agy-at-home browser stop
@@ -457,11 +458,15 @@ HELP_BROWSER = """Usage:
 Inspect and control the Chromium-based browser used by AGY at Home.
 
 Subcommands:
-  show                  show active browser, source (configured/auto-detected/attached),
+  show                  show the running browser (and the configured one, if it differs),
                         profile folder, CDP port, and running status (default)
   list                  list installed Chromium-based browsers and mark the one in use
-  use NAME|PATH         validate executable and save AGY_AT_HOME_BROWSER
-  reset                 unset AGY_AT_HOME_BROWSER (return to auto-detect)
+  use NAME|PATH         save AGY_AT_HOME_BROWSER and restart the bridge browser with it
+                        (skipped while a chat is running, or with --no-restart)
+  reset                 unset AGY_AT_HOME_BROWSER (back to auto-detect), restarting likewise
+
+A new browser can't read the old one's saved Google login: if Gemini shows you signed
+out after switching, run `agy-at-home browser open` and sign in again.
   open [URL]            start the bridge browser if needed and open URL in a new tab
                         (default: https://gemini.google.com)
   restart               stop and restart the bridge browser
@@ -506,15 +511,22 @@ Exit codes:
 """
 
 HELP_MODEL = """Usage:
-  agy-at-home model [deep|fast|auto|code]
+  agy-at-home model [best|deep|fast|auto|code]
 
 Show or change the default Gemini model (AGY_AT_HOME_MODEL) used by `ask` and `acp`.
 
 Without arguments, prints the current model and the allowed values.
-With a model name, validates and saves it to the config file.
+With a model name, validates and saves it to the config file. Running agents (T3 Code,
+Zed) pick up the change in their next new session.
+
+  best   the default: Neon (Deeper analysis) when the signed-in Google account has a paid
+         plan, Auto when it doesn't. Checked at the start of every chat, so switching
+         accounts needs no change here.
+  deep   always Neon; chats fail with exit 5 on an account without a paid plan
 
 Examples:
   agy-at-home model
+  agy-at-home model best
   agy-at-home model fast
   agy-at-home model auto
 
@@ -883,8 +895,19 @@ def _wants_help(cmd: str, rest: list[str]) -> bool:
     return any(token in ("-h", "--help") for token in rest)
 
 
+def _migrate_model_default() -> None:
+    """Turn the model setup saved before 0.8 (deep or auto) into "best" (see setup.migrate_model_default)."""
+    try:
+        from agy_at_home import setup
+        setup.migrate_model_default()
+    except Exception:
+        pass
+
+
 def main(argv: list[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else list(argv)
+    if not args or args[0] in ("ask", "acp", "--acp", "status", "model", "config"):
+        _migrate_model_default()
     if not args:
         if sys.stdin.isatty():
             print(format_overview())

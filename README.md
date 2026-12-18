@@ -19,7 +19,7 @@
 - Follow-ups open a new chat by default and list the session's earlier question and answer files (`.agy-at-home/questions/qN.md` and `.agy-at-home/answers/qN.md`). To keep one chat open for follow-ups instead, set `AGY_AT_HOME_WINDOW` to a number of minutes.
 - The server writes every tool call to `<STATE_DIR>/activity.jsonl`. The runner tails that log and streams file reads, searches, commands and edits to your terminal or ACP client.
 - Session state is saved under `~/.cache/agy-at-home/sessions/`, so follow-ups keep working if an ACP client restarts the agent process between turns.
-- Models: `deep` ("Deeper analysis", the default), `code` ("Code & complex work"), `fast` ("Everyday help") and `auto` (the web app's "Auto" mode).
+- Models: `best` (the default: Neon, "Deeper analysis", when the signed-in Google account has a paid plan, Auto when it doesn't; checked at the start of every chat, so switching accounts needs no setting change), `deep` (always "Deeper analysis"), `code` ("Code & complex work"), `fast` ("Everyday help") and `auto` (the web app's "Auto" mode).
 
 ## Quick start
 
@@ -45,7 +45,7 @@ agy-at-home config t3                     # prints the T3 Code provider entry (o
 
 `PREFIX=~/.local ./install.sh` installs without sudo into `~/.local/lib/agy-at-home` and `~/.local/bin`. Root-owned is the default because in full mode the model has no sudo and cannot replace files under `/usr/local`. For scripted/manual setup details, see [docs/setup.md](docs/setup.md).
 
-Requirements: Linux with systemd, Python 3.10+ for the agent/CLI (standard library only), `uv` (Python 3.12+) and `bubblewrap` for the server, Node.js 18+ for `agent-browser`, a Chromium-based browser, and a personal Google account (18+, US, Gemini Apps History on, English) with custom connectors in the Gemini web app. Without a paid Google AI plan, only `auto` mode is available (no Task mode); setup configures `AGY_AT_HOME_MODEL=auto` automatically.
+Requirements: Linux with systemd, Python 3.10+ for the agent/CLI (standard library only), `uv` (Python 3.12+) and `bubblewrap` for the server, Node.js 18+ for `agent-browser`, a Chromium-based browser, and a personal Google account (18+, US, Gemini Apps History on, English) with custom connectors in the Gemini web app. Without a paid Google AI plan, only `auto` mode is available (no Task mode); the default model, `best`, uses Auto on such accounts by itself.
 
 ## Let an agent set it up
 
@@ -122,7 +122,7 @@ agy-at-home ask -q "list the exported functions in api.py"
 Flags for `agy-at-home ask`:
 
 - `-C DIR`: project folder to work in (default: current directory).
-- `-m deep|code|fast|auto`: model choice (default: `AGY_AT_HOME_MODEL`, or `deep`).
+- `-m best|deep|code|fast|auto`: model choice (default: `AGY_AT_HOME_MODEL`, or `best`).
 - `-c`: continue the last `ask` session for that folder.
 - `--chat`: turn off Task mode (Task mode is on by default).
 - `--window MIN`: keep one chat open for `MIN` minutes (default: `0`).
@@ -168,7 +168,7 @@ agy-at-home config t3     # ~/.t3/userdata/settings.json under providerInstances
 agy-at-home config zed    # ~/.config/zed/settings.json under agent_servers
 ```
 
-In T3 Code, pick **AGY at Home** as the provider (`deep`, `fast` or `auto`) in a thread, or delegate to it from another agent:
+In T3 Code, pick **AGY at Home** as the provider (`best`, `deep`, `fast` or `auto`) in a thread, or delegate to it from another agent:
 
 ```text
 delegate_task(task: "<brief>", role: "review",
@@ -191,7 +191,7 @@ Settings live in `~/.config/agy-at-home/config` as `KEY=VALUE` lines, or in the 
 | `AGY_AT_HOME_SERVER_DIR` | Unit's `WorkingDirectory` | Path to the `server/` folder |
 | `AGY_AT_HOME_SERVER_ENV` | Unit's `EnvironmentFile` or `~/.config/agy-at-home/server.env` | Server environment file |
 | `AGY_AT_HOME_ACTIVITY` | `<server STATE_DIR>/activity.jsonl` | Server activity log |
-| `AGY_AT_HOME_MODEL` | `deep` | Default model for `ask` and `acp` (`deep`, `code`, `fast`, or `auto`) |
+| `AGY_AT_HOME_MODEL` | `best` | Default model for `ask` and `acp` (`best`, `deep`, `code`, `fast`, or `auto`) |
 | `AGY_AT_HOME_TIMEOUT` | `3600` | Seconds to wait for an answer |
 | `AGY_AT_HOME_WINDOW` | `0` | Minutes to keep one chat open for follow-ups (`0` closes after each turn) |
 | `AGY_AT_HOME_PAGE_WAIT` | `60` | Seconds to wait for the Gemini page to finish loading before using it |

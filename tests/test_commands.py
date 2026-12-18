@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+
 import io
 import json
 import os
@@ -205,18 +207,37 @@ class BrowserCommandTest(unittest.TestCase):
             self.assertIn("  /usr/bin/google-chrome", out)
             self.assertIn("* /usr/bin/brave-browser  (in use)", out)
 
-    def test_browser_use_and_reset(self) -> None:
-        with (
+    def _browser_env(self, *, running=True, pids=(4242,), exe="/usr/lib/chromium/chromium", chats=0):
+        return [
             mock.patch.object(config, "CONFIG", self.conf),
             mock.patch.dict(os.environ, {}, clear=False),
-            mock.patch("shutil.which", side_effect=lambda x: "/usr/bin/brave-browser" if x == "brave-browser" else None),
-            mock.patch.object(commands, "_cdp_info", return_value=(True, "Chrome")),
-        ):
-            os.environ.pop("AGY_AT_HOME_BROWSER", None)
+            mock.patch("shutil.which", side_effect=lambda x: "/usr/bin/brave-browser"
+                       if x in ("brave-browser", "/usr/bin/brave-browser") else None),
+            mock.patch.object(commands, "_cdp_info", return_value=(running, "Chrome")),
+            mock.patch.object(commands, "_find_bridge_browser_pids", return_value=list(pids)),
+            mock.patch.object(commands, "_running_browser_exe", return_value=exe if pids else None),
+            mock.patch.object(commands, "_chats_running", return_value=chats),
+            mock.patch.object(commands, "_stop_bridge_browser", return_value=0),
+            mock.patch.object(bridge, "ensure_browser"),
+            mock.patch("os.path.realpath", side_effect=lambda x: x),
+        ]
+
+    def _with(self, patches):
+        stack = contextlib.ExitStack()
+        mocks = [stack.enter_context(p) for p in patches]
+        os.environ.pop("AGY_AT_HOME_BROWSER", None)
+        return stack, mocks
+
+    def test_browser_use_restarts_our_running_browser(self) -> None:
+        stack, mocks = self._with(self._browser_env())
+        with stack:
             rc, out, err = _run_main(["browser", "use", "brave-browser"])
-            self.assertEqual(rc, 0)
+            self.assertEqual(rc, 0, err)
             self.assertIn("Set AGY_AT_HOME_BROWSER=brave-browser", out)
-            self.assertIn("browser restart", err)
+            self.assertIn("Restarted the bridge browser with /usr/bin/brave-browser", out)
+            self.assertIn("sign in again", out)
+            mocks[7].assert_called_once()      # _stop_bridge_browser
+            mocks[8].assert_called_once()      # ensure_browser
             self.assertEqual(config.read_env_file(self.conf).get("AGY_AT_HOME_BROWSER"), "brave-browser")
 
             rc_bad, _, err_bad = _run_main(["browser", "use", "nonexistent-browser"])
@@ -227,6 +248,42 @@ class BrowserCommandTest(unittest.TestCase):
             self.assertEqual(rc_rst, 0)
             self.assertIn("Cleared AGY_AT_HOME_BROWSER", out_rst)
             self.assertNotIn("AGY_AT_HOME_BROWSER", config.read_env_file(self.conf))
+
+    def test_browser_use_waits_for_running_chats(self) -> None:
+        stack, mocks = self._with(self._browser_env(chats=1))
+        with stack:
+            rc, _, err = _run_main(["browser", "use", "brave-browser"])
+            self.assertEqual(rc, 0)
+            self.assertIn("browser restart", err)
+            mocks[7].assert_not_called()
+
+    def test_browser_use_no_restart_and_not_running_and_attached(self) -> None:
+        stack, mocks = self._with(self._browser_env())
+        with stack:
+            rc, out, _ = _run_main(["browser", "use", "brave-browser", "--no-restart"])
+            self.assertEqual(rc, 0)
+            self.assertIn("until you run: agy-at-home browser restart", out)
+            mocks[7].assert_not_called()
+        stack, mocks = self._with(self._browser_env(running=False, pids=()))
+        with stack:
+            rc, out, _ = _run_main(["browser", "use", "brave-browser"])
+            self.assertIn("next chat starts it", out)
+            mocks[8].assert_not_called()
+        stack, mocks = self._with(self._browser_env(pids=()))
+        with stack:
+            rc, _, err = _run_main(["browser", "use", "brave-browser"])
+            self.assertEqual(rc, 0)
+            self.assertIn("didn't start", err)
+            mocks[7].assert_not_called()
+
+    def test_browser_show_reports_the_running_binary_not_the_configured_one(self) -> None:
+        stack, _ = self._with(self._browser_env())
+        with stack:
+            config.set_config_value("AGY_AT_HOME_BROWSER", "brave-browser")
+            rc, out, _ = _run_main(["browser"])
+            self.assertEqual(rc, 0)
+            self.assertIn("Browser:  /usr/lib/chromium/chromium (running)", out)
+            self.assertIn("browser restart", out)
 
     def test_browser_open_starts_browser_and_opens_new_tab(self) -> None:
         with (
