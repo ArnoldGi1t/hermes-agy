@@ -183,6 +183,8 @@ DOCUMENTED_KEYS: tuple[tuple[str, str], ...] = (
     ("AGY_AT_HOME_MODEL", "deep"),
     ("AGY_AT_HOME_TIMEOUT", "3600"),
     ("AGY_AT_HOME_WINDOW", "0"),
+    ("AGY_AT_HOME_PAGE_WAIT", "60"),
+    ("AGY_AT_HOME_TASK_WAIT", "30"),
     ("AGY_AT_HOME_CACHE", "~/.cache/agy-at-home"),
 )
 

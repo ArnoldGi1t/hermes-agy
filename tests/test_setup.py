@@ -655,6 +655,8 @@ class SetupTest(unittest.TestCase):
         fake_br2.eval.return_value = "Google Account: Default (default@gmail.com)"
         with mock.patch.object(bridge, "ACCOUNT", "other@gmail.com"), \
              mock.patch.object(bridge, "ensure_browser"), \
+             mock.patch.object(bridge, "TASK_MODE_CACHE", self.tmp / "task-mode.json"), \
+             mock.patch("time.sleep"), \
              mock.patch.object(bridge, "Browser", return_value=fake_br2):
             res = bridge.probe_account("", "AGY at Home")
         self.assertEqual(res["account"], "default@gmail.com")
