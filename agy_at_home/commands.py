@@ -46,6 +46,9 @@ def _cdp_info(port: str | None = None) -> tuple[bool, str]:
     return True, name
 
 
+_PROC_ROOT = Path("/proc")
+
+
 def _find_bridge_browser_pids(profile: Path, cdp_port: str) -> list[int]:
     """Return PIDs of running browser processes launched with our profile dir and CDP port."""
     targets = {str(profile).rstrip("/")}
@@ -56,7 +59,7 @@ def _find_bridge_browser_pids(profile: Path, cdp_port: str) -> list[int]:
     port_flag = f"--remote-debugging-port={cdp_port}"
     me = os.getpid()
     pids: list[int] = []
-    proc_root = Path("/proc")
+    proc_root = _PROC_ROOT
     if not proc_root.is_dir():
         return pids
     try:
@@ -78,24 +81,18 @@ def _find_bridge_browser_pids(profile: Path, cdp_port: str) -> list[int]:
         args = [a.decode("utf-8", errors="replace") for a in raw.split(b"\x00") if a]
         if not args:
             continue
-        has_port = port_flag in args or any(
-            args[i] == "--remote-debugging-port" and i + 1 < len(args) and args[i + 1] == cdp_port
-            for i in range(len(args))
-        )
+        # Chrome, Brave and other Chromium browsers rewrite their process title, so /proc/<pid>/cmdline
+        # is often one space-joined string rather than NUL-separated arguments. Match the flags in the
+        # joined line (with a space or the end after each value) so both forms work.
+        line = " " + " ".join(args) + " "
+        has_port = f" {port_flag} " in line or f" --remote-debugging-port {cdp_port} " in line
         if not has_port:
             continue
-        has_profile = False
-        for i, arg in enumerate(args):
-            if arg.startswith("--user-data-dir="):
-                val = arg.split("=", 1)[1].rstrip("/")
-                if val in targets:
-                    has_profile = True
-                    break
-            elif arg == "--user-data-dir" and i + 1 < len(args):
-                val = args[i + 1].rstrip("/")
-                if val in targets:
-                    has_profile = True
-                    break
+        has_profile = any(
+            f" --user-data-dir={t}{end} " in line or f" --user-data-dir {t}{end} " in line
+            for t in targets
+            for end in ("", "/")
+        )
         if has_profile:
             pids.append(pid)
     return sorted(pids)
@@ -218,6 +215,27 @@ def _running_browser_exe(pids: list[int]) -> str | None:
     return None
 
 
+def _same_browser(binary: str | None, running_exe: str | None) -> bool:
+    """Whether the configured browser command starts the running executable. Commands on PATH
+    are often launcher scripts (/usr/bin/google-chrome -> /opt/google/chrome/google-chrome runs
+    ./chrome; brave-browser runs ./brave; Debian's chromium runs /usr/lib/chromium/chromium), so
+    a script counts as the same browser when it sits in the running binary's folder or names it."""
+    if not binary or not running_exe:
+        return False
+    target = os.path.realpath(binary)
+    if target == running_exe:
+        return True
+    try:
+        with open(target, "rb") as f:
+            head = f.read(65536)
+    except OSError:
+        return False
+    if not head.startswith(b"#!"):
+        return False
+    folder = os.path.dirname(running_exe)
+    return os.path.dirname(target) == folder or folder.encode() in head
+
+
 def _chats_running() -> int:
     """How many bridge runs (ACP turns, `ask`) are in progress right now."""
     count = 0
@@ -316,7 +334,7 @@ def cmd_status(argv: list[str]) -> int:
     if not acct and answers.get("account"):
         acct = str(answers["account"])
         acct_src = "setup"
-    model, model_src = _effective_setting("AGY_AT_HOME_MODEL", "deep")
+    model, model_src = _effective_setting("AGY_AT_HOME_MODEL", config.FALLBACK_MODEL)
     connector, _ = _effective_setting("AGY_AT_HOME_CONNECTOR", "AGY at Home")
 
     data = {
@@ -371,8 +389,8 @@ def cmd_status(argv: list[str]) -> int:
         else:
             br_label = browser.get("running_exe") or browser["binary"] or browser["cdp_browser"] or "browser"
             br_str = f"{br_label} (port {browser['cdp_port']}) — running"
-            want = os.path.realpath(browser["binary"]) if browser["binary"] else None
-            if browser.get("running_exe") and want and want != browser.get("running_exe"):
+            if browser.get("running_exe") and browser["binary"] \
+                    and not _same_browser(browser["binary"], browser.get("running_exe")):
                 br_str += f"; set to {browser['binary']}, run `agy-at-home browser restart` to switch"
     elif browser["binary"]:
         br_str = f"{browser['binary']} ({browser['source']}, port {browser['cdp_port']}) — not running"
@@ -462,7 +480,7 @@ def _switch_running_browser(binary: str, restart: bool = True) -> int:
               "being used. Close it to switch.", file=sys.stderr)
         return 0
     current = _running_browser_exe(pids)
-    if current and current == os.path.realpath(binary):
+    if current and _same_browser(binary, current):
         print("The running bridge browser already is this browser.")
         return 0
     if not restart:
@@ -505,8 +523,7 @@ def cmd_browser(argv: list[str]) -> int:
             print(f"Browser:  {info['cdp_browser']} (attached on port {info['cdp_port']})")
         elif info["running_exe"]:
             print(f"Browser:  {info['running_exe']} (running)")
-            want = os.path.realpath(info["binary"]) if info["binary"] else None
-            if want and want != info["running_exe"]:
+            if info["binary"] and not _same_browser(info["binary"], info["running_exe"]):
                 print(f"Next:     {info['binary']} ({info['source']}); run `agy-at-home browser restart` to switch now")
         elif info["configured"] and not info["binary"]:
             print(f"Browser:  {info['configured']} (configured via AGY_AT_HOME_BROWSER — NOT FOUND)")
@@ -648,7 +665,8 @@ def cmd_account(argv: list[str]) -> int:
                 detected = bridge.detect_signed_in_account()
             except Exception:
                 detected = None
-            print(f"Signed in:  {detected or '(not detected)'}")
+            # Read from the browser's active tab only (no new tab): it may not be a Gemini page.
+            print(f"Signed in:  {detected or '(not detected: the active tab is not a signed-in Gemini page)'}")
         else:
             print("Signed in:  (browser not running)")
         return 0

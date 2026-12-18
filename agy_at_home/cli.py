@@ -464,14 +464,14 @@ Subcommands:
   use NAME|PATH         save AGY_AT_HOME_BROWSER and restart the bridge browser with it
                         (skipped while a chat is running, or with --no-restart)
   reset                 unset AGY_AT_HOME_BROWSER (back to auto-detect), restarting likewise
-
-A new browser can't read the old one's saved Google login: if Gemini shows you signed
-out after switching, run `agy-at-home browser open` and sign in again.
   open [URL]            start the bridge browser if needed and open URL in a new tab
                         (default: https://gemini.google.com)
   restart               stop and restart the bridge browser
   stop                  stop only the browser started by AGY at Home (refuses to kill
                         an externally attached browser)
+
+A new browser can't read the old one's saved Google login: if Gemini shows you signed
+out after switching, run `agy-at-home browser open` and sign in again.
 
 Examples:
   agy-at-home browser
