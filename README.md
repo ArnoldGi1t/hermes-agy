@@ -75,6 +75,10 @@ Rules:
 - If the same exit code repeats 3 times in a row with the same message, show the user the output and stop.
 ```
 
+### Agent skill
+
+`install.sh` also installs [`skills/agy-at-home/SKILL.md`](skills/agy-at-home/SKILL.md) into `~/.agents/skills/agy-at-home/`, where opencode, Codex and other coding agents look for skills. It tells an agent how to ask Gemini about a folder, finish or repair setup with `setup --agent`, and change settings. `agy-at-home update` refreshes it, `agy-at-home uninstall` removes it, and `AGY_AT_HOME_NO_SKILL=1 ./install.sh` skips it. A `SKILL.md` you wrote yourself in that folder is never overwritten.
+
 ## Connect Gemini (the only manual part)
 
 Requirements: a personal Google account (18+, US, **Gemini Apps History** on, language **English**).
@@ -143,16 +147,17 @@ Exit codes:
 | `8` | MCP server or public tunnel is down |
 | `130` | Interrupted with Ctrl-C (run cancelled and tab closed) |
 
-Other subcommands:
+### Commands
 
-- `agy-at-home setup [--agent|--status [--json]|--from STEP|--restart|--yes]`: guided, resumable setup from fresh install to working connector.
-- `agy-at-home acp`: run the ACP agent over stdio (also runs when invoked with no arguments and a non-tty stdin).
-- `agy-at-home doctor [--live]`: check every piece of the setup; `--live` sends a one-word test question end to end.
-- `agy-at-home config [t3|zed|all]`: print client config snippets with your install path filled in.
-- `agy-at-home config set|get|list [...]`: read or update `AGY_AT_HOME_*` settings in `~/.config/agy-at-home/config`.
-- `agy-at-home server status|start|stop|restart|logs|passphrase [NEW]`: control the MCP server service.
-- `agy-at-home bridge [flags]`: run the low-level browser bridge directly.
-- `agy-at-home uninstall [--yes] [--keep-config]`: remove AGY at Home, its systemd user units, and its Tailscale Funnel mapping.
+Every command supports `--help` (`agy-at-home help <command>`). See [docs/cli.md](docs/cli.md) for the full CLI reference.
+
+| Command | What it does |
+|---|---|
+| `setup`, `status`, `doctor` | Guided setup, one-screen status (`--json`), and full diagnostics (`--live`) |
+| `ask`, `acp`, `bridge` | Ask from the terminal, run as an ACP editor agent, or drive the bridge directly |
+| `config`, `browser`, `account`, `model`, `connector` | Change everyday settings, pick/open/restart the browser, switch account/model, view or rename the connector |
+| `server`, `tunnel`, `logs` | Control the MCP server and public tunnel, view server/browser/setup logs |
+| `update`, `completion`, `version`, `uninstall` | Update, shell completions (`bash`/`zsh`/`fish`), version check, and clean removal |
 
 ## Using it from an ACP client
 

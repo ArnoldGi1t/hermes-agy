@@ -118,9 +118,10 @@ def set_config_value(key: str, value: str, path: Path | None = None, update_env:
     replaced = False
     new_lines: list[str] = []
     for line in lines:
-        if not replaced and pattern.match(line):
-            new_lines.append(f"{key}={value}")
-            replaced = True
+        if pattern.match(line):
+            if not replaced:   # first occurrence is replaced; later duplicates (which would win) are dropped
+                new_lines.append(f"{key}={value}")
+                replaced = True
         else:
             new_lines.append(line)
     if not replaced:
@@ -132,6 +133,58 @@ def set_config_value(key: str, value: str, path: Path | None = None, update_env:
             global DEFAULT_MODEL
             DEFAULT_MODEL = value
     return target
+
+
+def unset_config_value(key: str, path: Path | None = None, update_env: bool = True) -> bool:
+    """Atomically remove KEY=... from the user config file. Returns True if a line was removed."""
+    target = Path(path).expanduser() if path is not None else CONFIG
+    removed = False
+    try:
+        existing = target.read_text()
+    except OSError:
+        existing = ""
+    if existing:
+        lines = existing.splitlines()
+        pattern = re.compile(rf"^\s*(?:export\s+)?{re.escape(key)}\s*=")
+        new_lines: list[str] = []
+        for line in lines:
+            if pattern.match(line):
+                removed = True
+            else:
+                new_lines.append(line)
+        if removed:
+            body = ("\n".join(new_lines) + "\n") if new_lines else ""
+            write_private(target, body)
+    if update_env:
+        os.environ.pop(key, None)
+        if key == "AGY_AT_HOME_MODEL":
+            global DEFAULT_MODEL
+            DEFAULT_MODEL = "deep"
+    return removed
+
+
+DOCUMENTED_KEYS: tuple[tuple[str, str], ...] = (
+    ("AGY_AT_HOME_PATH", ""),
+    ("AGY_AT_HOME_SERVER_UNIT", "agy-at-home-server"),
+    ("AGY_AT_HOME_SERVER_DIR", ""),
+    ("AGY_AT_HOME_SERVER_ENV", "~/.config/agy-at-home/server.env"),
+    ("AGY_AT_HOME_ACTIVITY", "~/.local/state/agy-at-home/activity.jsonl"),
+    ("AGY_AT_HOME_BRIDGE", " ".join(_DEFAULT_BRIDGE)),
+    ("AGY_AT_HOME_AGENT_BROWSER", "agent-browser"),
+    ("AGY_AT_HOME_ACCOUNT", ""),
+    ("AGY_AT_HOME_CONNECTOR", "AGY at Home"),
+    ("AGY_AT_HOME_BROWSER", "(auto-detect)"),
+    ("AGY_AT_HOME_BROWSER_PROFILE", "~/.config/agy-at-home/browser-profile"),
+    ("AGY_AT_HOME_CDP_PORT", "9226"),
+    ("AGY_AT_HOME_DISPLAY", ""),
+    ("AGY_AT_HOME_BROWSER_ARGS", ""),
+    ("AGY_AT_HOME_STRIP_PROXY", ""),
+    ("AGY_AT_HOME_SKIP_SERVER_CHECK", ""),
+    ("AGY_AT_HOME_MODEL", "deep"),
+    ("AGY_AT_HOME_TIMEOUT", "3600"),
+    ("AGY_AT_HOME_WINDOW", "0"),
+    ("AGY_AT_HOME_CACHE", "~/.cache/agy-at-home"),
+)
 
 
 def debug(msg: str) -> None:

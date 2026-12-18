@@ -9,6 +9,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -649,3 +650,58 @@ class InstallerScriptTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SkillInstallTest(unittest.TestCase):
+    """install.sh writes ~/.agents/skills/agy-at-home/SKILL.md; uninstall removes only ours."""
+
+    REPO = Path(__file__).resolve().parent.parent
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.home = Path(self._tmp.name) / "home"
+        self.home.mkdir()
+        self.skill = self.home / ".agents" / "skills" / "agy-at-home" / "SKILL.md"
+
+    def _skill_block(self) -> str:
+        text = (self.REPO / "install.sh").read_text()
+        start = text.index('SKILL_SRC="$REPO_DIR/skills/agy-at-home/SKILL.md"')
+        end = text.index('if [ "$RUN_SERVER" -eq 1 ]; then')
+        return text[start:end]
+
+    def _run_block(self) -> subprocess.CompletedProcess:
+        script = f'REPO_DIR={shlex.quote(str(self.REPO))}\n' + self._skill_block()
+        env = dict(os.environ, HOME=str(self.home))
+        env.pop("AGY_AT_HOME_SKILLS_DIR", None)
+        env.pop("AGY_AT_HOME_NO_SKILL", None)
+        return subprocess.run(["sh", "-ec", script], capture_output=True, text=True, env=env)
+
+    def test_shipped_skill_has_frontmatter_and_marker(self):
+        text = (self.REPO / "skills" / "agy-at-home" / "SKILL.md").read_text()
+        self.assertTrue(text.startswith("---\nname: agy-at-home\ndescription: "))
+        self.assertIn(uninstall.SKILL_MARK, text)
+
+    def test_install_writes_skill_and_refreshes_ours(self):
+        r = self._run_block()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(self.skill.is_file())
+        self.skill.write_text("old " + uninstall.SKILL_MARK)
+        self._run_block()
+        self.assertEqual(self.skill.read_text(), (self.REPO / "skills" / "agy-at-home" / "SKILL.md").read_text())
+
+    def test_install_leaves_foreign_skill_alone(self):
+        self.skill.parent.mkdir(parents=True)
+        self.skill.write_text("someone else's skill")
+        r = self._run_block()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.skill.read_text(), "someone else's skill")
+        self.assertIn("left it alone", r.stdout)
+
+    def test_uninstall_removes_only_our_skill(self):
+        self.skill.parent.mkdir(parents=True)
+        with mock.patch.dict(os.environ, {"HOME": str(self.home)}):
+            self.skill.write_text("someone else's skill")
+            self.assertIsNone(uninstall._skill_file())
+            self.skill.write_text("x " + uninstall.SKILL_MARK)
+            self.assertEqual(uninstall._skill_file(), self.skill)

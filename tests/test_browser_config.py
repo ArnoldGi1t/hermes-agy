@@ -192,15 +192,19 @@ class ConfigCLITest(unittest.TestCase):
             self.assertFalse(config.valid_config_key(bad), bad)
 
     def test_set_get_list_round_trip(self) -> None:
-        rc, out, err = self._run_config("list")
-        self.assertEqual(rc, 0, err)
-        self.assertEqual(out, "")
-
-        rc, out, err = self._run_config("get", "AGY_AT_HOME_BROWSER")
-        self.assertEqual(rc, 1)
-        self.assertEqual(out, "")
-
         with mock.patch.dict(os.environ, {}, clear=False):
+            for k, _ in config.DOCUMENTED_KEYS:
+                os.environ.pop(k, None)
+
+            rc, out, err = self._run_config("list")
+            self.assertEqual(rc, 0, err)
+            self.assertIn("AGY_AT_HOME_MODEL=deep  (default)", out)
+            self.assertIn("AGY_AT_HOME_CDP_PORT=9226  (default)", out)
+
+            rc, out, err = self._run_config("get", "AGY_AT_HOME_BROWSER")
+            self.assertEqual(rc, 1)
+            self.assertEqual(out, "")
+
             rc, out, err = self._run_config("set", "AGY_AT_HOME_BROWSER", "brave-browser")
             self.assertEqual(rc, 0, err)
             self.assertEqual(out.strip(), "AGY_AT_HOME_BROWSER=brave-browser")
@@ -223,13 +227,10 @@ class ConfigCLITest(unittest.TestCase):
             self.conf.write_text(self.conf.read_text() + "UNRELATED_KEY=ignore\n")
             rc, out, err = self._run_config("list")
             self.assertEqual(rc, 0, err)
-            self.assertEqual(
-                out.splitlines(),
-                [
-                    "AGY_AT_HOME_BROWSER=/usr/bin/vivaldi",
-                    "AGY_AT_HOME_CDP_PORT=9333",
-                ],
-            )
+            self.assertIn("AGY_AT_HOME_BROWSER=/usr/bin/vivaldi  (config)", out)
+            self.assertIn("AGY_AT_HOME_CDP_PORT=9333  (config)", out)
+            self.assertIn("AGY_AT_HOME_MODEL=deep  (default)", out)
+            self.assertNotIn("UNRELATED_KEY", out)
 
     def test_invalid_keys_and_values_rejected(self) -> None:
         rc, _, err = self._run_config("set", "PATH", "/tmp")
@@ -260,3 +261,16 @@ class ConfigCLITest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SetConfigDuplicatesTest(unittest.TestCase):
+    def test_set_drops_later_duplicates(self):
+        import tempfile
+        from pathlib import Path
+        from agy_at_home import config as cfg
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "config"
+            p.write_text("# c\nAGY_AT_HOME_MODEL=deep\nOTHER=1\nexport AGY_AT_HOME_MODEL=fast\n")
+            cfg.set_config_value("AGY_AT_HOME_MODEL", "auto", path=p, update_env=False)
+            self.assertEqual(p.read_text(), "# c\nAGY_AT_HOME_MODEL=auto\nOTHER=1\n")
+            self.assertEqual(cfg.read_env_file(p)["AGY_AT_HOME_MODEL"], "auto")

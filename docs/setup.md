@@ -18,7 +18,7 @@ Everything lives in one repo (`Wizhill05/agy-at-home`), with four parts that bui
 | **MCP server** | Gives the model file and shell tools on this machine and logs tool activity | `server/` |
 | **Custom connector** | Connects your Google account in the Gemini web app to your MCP server | You, in the Gemini web app |
 | **Browser + bridge** | Drives `gemini.google.com` over CDP via `agent-browser` and a Chromium-based browser | `agy_at_home/bridge.py`, npm |
-| **Agent + CLI** | Provides `agy-at-home setup`, `ask`, `acp`, `doctor`, `config`, `server` and `uninstall` | `agy_at_home/`, `bin/` |
+| **Agent + CLI** | Provides `agy-at-home` commands (`setup`, `status`, `ask`, `acp`, `doctor`, `config`, `browser`, `account`, `model`, `connector`, `server`, `tunnel`, `logs`, `update`, `uninstall`; see [docs/cli.md](cli.md)) | `agy_at_home/`, `bin/` |
 
 ## Before you start
 
@@ -128,14 +128,13 @@ By default, when nothing is already listening on the CDP port, AGY at Home searc
 
 ### Picking a specific browser
 
-Use `agy-at-home config` to set a browser by command name on `PATH` or by absolute path (without editing env files by hand):
+Use `agy-at-home browser` (or `agy-at-home config`) to list, switch, or reset the browser without editing config files by hand (see [docs/cli.md](cli.md#browser)):
 
 ```bash
-agy-at-home config set AGY_AT_HOME_BROWSER brave-browser
-# or an absolute path:
-agy-at-home config set AGY_AT_HOME_BROWSER /usr/bin/vivaldi
-agy-at-home config get AGY_AT_HOME_BROWSER
-agy-at-home config list
+agy-at-home browser list
+agy-at-home browser use brave-browser          # or a full path like /usr/bin/vivaldi
+agy-at-home browser restart                    # if the bridge browser is already running
+agy-at-home browser reset                      # back to auto-detect
 ```
 
 If `AGY_AT_HOME_BROWSER` is set to a binary that cannot be found, AGY at Home reports that the configured browser was not found instead of silently falling back to another browser.
@@ -373,7 +372,7 @@ Start the browser **without** the debugging port once to sign in:
 google-chrome --user-data-dir="$HOME/.config/agy-at-home/browser-profile" https://gemini.google.com
 ```
 
-Sign in, then close the browser. Set `AGY_AT_HOME_ACCOUNT=you@gmail.com` in `~/.config/agy-at-home/config`.
+Sign in, then close the browser. Set your account with `agy-at-home account use you@gmail.com` (or edit `~/.config/agy-at-home/config` with `agy-at-home config edit`; see [docs/cli.md](cli.md) for all everyday setting commands).
 
 ### 5. Add the connector in Gemini
 
@@ -382,7 +381,7 @@ Sign in, then close the browser. Set `AGY_AT_HOME_ACCOUNT=you@gmail.com` in `~/.
 3. Tick "I understand and accept…" and click **Connect**.
 4. Google asks to "Link your Google Account and … account" (named after your hostname): click **Agree and continue**.
 5. On the "Authorize AGY at Home" page from your machine, enter the passphrase (`agy-at-home server passphrase`) and click **Authorize**.
-6. "Save your custom app": name it **AGY at Home** (or set `AGY_AT_HOME_CONNECTOR` to the name you pick; case doesn't matter) and click **Connect**.
+6. "Save your custom app": name it **AGY at Home** (or rename it with `agy-at-home connector name <NAME>`; see [docs/cli.md](cli.md#connector)) and click **Connect**.
 7. Optional, for unattended runs: under **Custom apps**, open the app and set **Available actions** ("Read only" and "Write / delete") to **Allow**. Otherwise Gemini asks before tool calls and the bridge clicks "Allow once" for you.
 
 ### 6. Verify
