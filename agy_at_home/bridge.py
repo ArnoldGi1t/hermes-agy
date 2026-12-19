@@ -1238,7 +1238,7 @@ def start_chat(br: Browser, project: Path, qid: str, question: str, window: int,
         body = " ".join((dlg.get("text") or "").split())[:300]
         detail = f"{heading}: {body}" if heading and not body.startswith(heading) else (body or heading or "unknown dialog")
         raise RuntimeError(f"A dialog is covering the Gemini page: {detail}")
-    box = br.ref(r'textbox "(?:Enter a prompt for Gemini|Ask Gemini)"')
+    box = br.ref(r'textbox "(?:Enter a prompt for Gemini|Ask Gemini|Describe (?:a )?task)"')
     br.run("click", box)
     br.run("press", "Control+a")
     br.run("press", "Backspace")
@@ -1302,7 +1302,7 @@ def probe_account(account: str | None = None, connector: str | None = None) -> d
             task_mode = bool(find_task_toggle(br, shown_account or account, wait_s=TASK_TOGGLE_WAIT))
 
             has_connector = False
-            box = br.try_ref(r'textbox "(?:Enter a prompt for Gemini|Ask Gemini)"', tries=3, delay=0.5)
+            box = br.try_ref(r'textbox "(?:Enter a prompt for Gemini|Ask Gemini|Describe (?:a )?task)"', tries=3, delay=0.5)
             if box:
                 connector_typed = "@" + (connector.split()[0] if connector.split() else connector)
                 br.run("click", box)
