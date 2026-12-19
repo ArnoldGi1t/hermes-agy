@@ -1225,7 +1225,7 @@ def start_chat(br: Browser, project: Path, qid: str, question: str, window: int,
         if task_btn:
             br.run("click", task_btn)
             # The editor cycles the placeholder ("Describe task" / "Try @ for more"), so prefer the toggle state
-            br.wait_fn('[...document.querySelectorAll("button[aria-pressed=true],[role=\"tab\"][aria-selected=\"true\"]")].some(b => b.innerText.trim() === "Task") || '
+            br.wait_fn('[...document.querySelectorAll("button[aria-pressed=true],[role=tab][aria-selected=true]")].some(b => b.innerText.trim() === "Task") || '
                        '/describe (a )?task/i.test(document.querySelector(".ql-editor")?.dataset.placeholder || "")', 15000)
             log("mode: Task")
         elif _task_mode_known(shown_email or account):
