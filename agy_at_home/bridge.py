@@ -1017,15 +1017,15 @@ def detect_signed_in_account(session: str = "agyh-setup") -> str | None:
     return None
 
 
-def _find_connector_item(br: Browser, connector: str, tries: int = 4, delay: float = 0.5) -> tuple[str | None, list[str]]:
-    pat = re.compile(rf'menuitem "{re.escape(connector)}"[^\n]*?\bref=(e\d+)', re.I)   # Gemini may change the case
+def _find_connector_item(br: Browser, connector: str, tries: int = 10, delay: float = 0.8) -> tuple[str | None, list[str]]:
+    pat = re.compile(rf'(?:menuitem|option) "{re.escape(connector)}"[^\n]*?\bref=(e\d+)', re.I)   # Gemini may change the case
     items: list[str] = []
     for i in range(tries):
         snap = br.run("snapshot", "-i")
         m = pat.search(snap)
         if m:
             return "@" + m.group(1), items
-        items = list(dict.fromkeys(re.findall(r'menuitem "([^"]+)"', snap)))
+        items = list(dict.fromkeys(re.findall(r'(?:menuitem|option) "([^"]+)"', snap)))
         if i + 1 < tries:
             time.sleep(delay)
     return None, items
@@ -1246,6 +1246,14 @@ def start_chat(br: Browser, project: Path, qid: str, question: str, window: int,
     br.run("type", box, connector_typed)
     br.run("wait", "1500")
     conn_ref, seen_items = _find_connector_item(br, connector)
+    if not conn_ref and not seen_items:
+        # On a fresh tab, the first @ typing can happen before the mention menu finishes initializing; retry once.
+        br.run("click", box)
+        br.run("press", "Control+a")
+        br.run("press", "Backspace")
+        br.run("type", box, connector_typed)
+        br.run("wait", "2000")
+        conn_ref, seen_items = _find_connector_item(br, connector)
     if not conn_ref:
         msg = (
             f'No connector named "{connector}" in this account\'s Gemini. '
