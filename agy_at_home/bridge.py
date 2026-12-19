@@ -1265,8 +1265,39 @@ def start_chat(br: Browser, project: Path, qid: str, question: str, window: int,
             msg += " No menu items appeared."
         raise ConnectorError(msg)
     br.run("click", conn_ref)
-    br.run("keyboard", "inserttext", prompt_text(project, qid, question, window))
-    br.run("press", "Enter")
+    text = prompt_text(project, qid, question, window)
+    if len(text.encode("utf-8")) > 60_000:
+        mp = model_project_path(project)
+        short_q = (
+            f"The full question is saved at {mp}/{STATE_FOLDER}/questions/{qid}.md "
+            f"(too long to paste directly). Read it completely with read_file before answering."
+        )
+        text = prompt_text(project, qid, short_q, window)
+    # Gemini's newer contenteditable editor treats raw newlines in `keyboard inserttext` as Enter,
+    # submitting the prompt cut off at the first line. Dispatch a plain-text paste event instead.
+    paste_js = (
+        "(()=>{const el=document.activeElement;"
+        "if(!el||(!el.isContentEditable&&el.tagName!=='TEXTAREA'))return false;"
+        f"const dt=new DataTransfer();dt.setData('text/plain',{json.dumps(text)});"
+        "el.dispatchEvent(new ClipboardEvent('paste',{clipboardData:dt,bubbles:true,cancelable:true}));"
+        "return true;})()"
+    )
+    if br.eval(paste_js) is not True:
+        br.run("keyboard", "inserttext", re.sub(r"\s*\n+\s*", " ", text))
+    br.run("wait", "400")
+    # Never submit if the pasted text didn't land cleanly (avoid truncated prompts).
+    has_end = br.eval(
+        "(()=>{const el=document.activeElement;"
+        "return !!(el&&(el.innerText||'').includes('=== End of question ==='));})()"
+    )
+    if has_end is not True:
+        br.run("keyboard", "inserttext", re.sub(r"\s*\n+\s*", " ", text))
+        br.run("wait", "300")
+    send_btn = br.try_ref(r'button "Send message"', tries=4, delay=0.5)
+    if send_btn:
+        br.run("click", send_btn)
+    else:
+        br.run("press", "Enter")
     # Sent once the model starts generating; the chat's own URL can take a while to appear.
     br.wait_fn('!!document.querySelector("button[aria-label*=\\"Stop\\"]") || '
                '/\\/app\\/[0-9a-f]+/.test(location.pathname)', 60000)
