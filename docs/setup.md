@@ -22,6 +22,12 @@ Everything lives in one repo (`Wizhill05/agy-at-home`), with four parts that bui
 
 ## Before you start
 
+> [!WARNING]
+> **Use at your own risk.** AGY at Home drives the Gemini web app with automation. That's a legal gray area and may go against Google's terms, so Google could limit, suspend or ban the Google account you use with it. Proceed with caution.
+>
+> - Don't want to risk your main account? Add a throwaway Google account as a family member of your Google AI Pro plan (family members share the plan's Gemini limits) and sign in with that account here.
+> - Use a different browser from your everyday one (see [Choosing the browser](#choosing-the-browser)), so the two don't interfere with each other.
+
 You need:
 
 - **A Linux machine with systemd.** A VM or spare machine is best: in full mode, the model can do anything your user account can do. Read [Security in docs/server.md](server.md#security). macOS and Windows are not supported because the server needs systemd and `bubblewrap`.
@@ -119,7 +125,7 @@ For any other ACP client, run `/usr/local/bin/agy-at-home acp` over stdio. ACP c
 
 AGY at Home does **not** bundle a browser. It drives any installed Chromium-based browser over the Chrome DevTools Protocol (CDP) using the `agent-browser` CLI.
 
-- **Supported:** Chromium-based browsers — Google Chrome, Chromium, Brave, Microsoft Edge, Vivaldi, and other Chromium-based browsers such as Ardia.
+- **Supported:** Chromium-based browsers — Google Chrome, Chromium, Brave, Microsoft Edge, Vivaldi, and other Chromium-based browsers — and [Ardia](#ardia), which AGY at Home drives with Ardia's own `ardia browse` command.
 - **Not supported:** Firefox and Safari (they do not support CDP).
 
 By default, when nothing is already listening on the CDP port, AGY at Home searches `PATH` in this order:
@@ -134,6 +140,7 @@ Use `agy-at-home browser` (or `agy-at-home config`) to list, switch, or reset th
 agy-at-home browser list
 agy-at-home browser use brave-browser          # or a full path like /usr/bin/vivaldi; restarts the bridge browser
 agy-at-home browser open                       # sign in to Gemini again if the new browser shows you signed out
+agy-at-home browser use ardia                  # use Ardia, driven by its own CLI (see Ardia below)
 agy-at-home browser reset                      # back to auto-detect
 ```
 
@@ -159,21 +166,37 @@ google-chrome --remote-debugging-port=9226 --user-data-dir="$HOME/.config/agy-at
 
 (Substitute your browser binary and profile folder as needed.) Once it is running, `agy-at-home setup`, `agy-at-home ask`, and `agy-at-home doctor` use it automatically; `agy-at-home doctor` reports `attached to a browser already listening on port 9226`.
 
-### Browsers with their own agent CLI (e.g. Ardia)
+### Ardia
 
-Some Chromium-based browsers ship their own agent CLI — for example, Ardia ships `ardia browse`, an `agent-browser`-style command set over its own CDP client.
+[Ardia](https://ardia.dev) is supported directly. AGY at Home drives it through Ardia's own `ardia browse` command in place of `agent-browser`, so chats run in your Ardia windows with Ardia's Google sign-in and no debugging port.
 
-The **supported** way to use such a browser with AGY at Home is either:
+1. Install Ardia, and in Ardia turn on **Settings > Plugins > Command Line**. That puts the `ardia` command on `PATH`.
+2. Switch AGY at Home to it, then sign in to Google there once:
 
-1. Point `AGY_AT_HOME_BROWSER` at the browser binary (`agy-at-home config set AGY_AT_HOME_BROWSER <binary>`), or
-2. Start the browser with `--remote-debugging-port=9226 --user-data-dir=<separate profile>` so AGY at Home attaches over the CDP port.
+   ```bash
+   agy-at-home browser use ardia     # sets AGY_AT_HOME_DRIVER=ardia and finds Ardia's launcher
+   agy-at-home browser open          # opens gemini.google.com in Ardia
+   ```
 
-`AGY_AT_HOME_AGENT_BROWSER` can swap out the `agent-browser` driver only if the replacement CLI accepts all of `agent-browser`'s global flags and subcommands used by `agy_at_home/bridge.py`:
+3. The first time the `ardia` command controls Ardia, Ardia asks whether to allow it. Choose **Always Allow**.
 
-- **Global flags:** `--session NAME --cdp PORT --pin-tab`
-- **Subcommands:** `tab new <url>`, `tab close`, `get url`, `snapshot -i` (returning `ref=eN` accessibility refs), `eval <js>` (returning JSON), `wait <ms>`, `wait --fn <js> --timeout <ms>`, `click <ref>`, `find text <str> click`, `type <ref> <text>`, `press <key>`, and `keyboard inserttext <text>`
+How it differs from the default driver:
 
-Swapping `AGY_AT_HOME_AGENT_BROWSER` (for example to `ardia browse`) is untested for Ardia and is not guaranteed to work.
+- AGY at Home opens one tab per chat in Ardia, shows it (Gemini hides its mode picker in a tab that was never shown), and closes only the tabs it opened.
+- Ardia only takes clicks and typing in the tab it's showing, so chats that start together take turns while they set up and send (a few seconds each), then run side by side. Switching tabs in Ardia during those seconds can make a chat fail.
+- When a chat needs Ardia and it isn't running, AGY at Home starts it (`AGY_AT_HOME_BROWSER`, set by `browser use ardia`) and waits for it to answer. `browser stop` and `browser restart` leave Ardia alone; quit it from its own menu.
+- `AGY_AT_HOME_BROWSER_PROFILE`, `AGY_AT_HOME_CDP_PORT` and `AGY_AT_HOME_BROWSER_ARGS` don't apply.
+- `agy-at-home browser reset` (or `browser use <another browser>`) switches back to `agent-browser`.
+
+On Linux, Ardia keeps its control files in `~/.local/share/ardia-gpui/Chromium`, while `ardia browse` looks in `~/.config/ardia` by default. AGY at Home finds the folder and passes `--data-dir`; set `AGY_AT_HOME_ARDIA_DATA_DIR` if yours is elsewhere. If Ardia says the command line's control socket is unavailable, check that `~/.local`, `~/.local/bin` and `~/.local/share` aren't writable by your group or others (`chmod g-w,o-w` them), then turn the plugin off and on.
+
+| Setting | Default | What it controls |
+|---|---|---|
+| `AGY_AT_HOME_DRIVER` | `agent-browser` | `ardia` drives pages with `ardia browse` |
+| `AGY_AT_HOME_ARDIA` | `ardia` | The `ardia` command (split on spaces). `ardia --port 9226` makes `ardia browse` drive a plain browser on that debugging port instead of the Ardia app |
+| `AGY_AT_HOME_ARDIA_DATA_DIR` | found automatically | The folder with `ArdiaControl.json` |
+
+`AGY_AT_HOME_AGENT_BROWSER` can still swap the `agent-browser` command for another CLI that accepts its flags (`--session NAME --cdp PORT --pin-tab`) and subcommands (`tab new`, `tab close`, `get url`, `snapshot -i`, `eval`, `wait`, `click`, `find text … click`, `type`, `press`, `keyboard inserttext`).
 
 ## Troubleshooting
 

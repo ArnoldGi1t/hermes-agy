@@ -21,6 +21,10 @@ If setup is not finished, finish it (next section) before asking questions.
 
 ## Set it up or repair it
 
+Before a first setup, show the user this warning word for word (setup prints it too, under "Tell the user before going on"):
+
+> **Use at your own risk.** AGY at Home drives the Gemini web app with automation. That's a legal gray area and may go against Google's terms, so Google could limit, suspend or ban the Google account you use with it. Proceed with caution. Safer: add a throwaway Google account as a family member of your Google AI Pro plan (it shares the plan's Gemini limits) and use that account here, and use a different browser from your everyday one so the two don't interfere.
+
 Run `agy-at-home setup --agent`. Allow it at least 5 minutes. Then go by the exit code:
 
 | Exit | What to do |
@@ -70,7 +74,7 @@ agy-at-home ask -q -c "follow-up question"      # continue the last session in t
 
 | Task | Command |
 |------|---------|
-| Show or pick the browser | `agy-at-home browser`, `agy-at-home browser list`, `agy-at-home browser use NAME` |
+| Show or pick the browser | `agy-at-home browser`, `agy-at-home browser list`, `agy-at-home browser use NAME` (`use ardia` for the Ardia browser) |
 | Open the browser (for example to sign in again) | `agy-at-home browser open` |
 | Google account | `agy-at-home account`, `agy-at-home account use EMAIL` |
 | Default model | `agy-at-home model`, `agy-at-home model auto` |

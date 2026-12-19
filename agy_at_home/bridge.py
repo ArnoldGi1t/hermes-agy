@@ -39,6 +39,11 @@ Settings (environment variables; all optional except the connector name if you r
   AGY_AT_HOME_DISPLAY            DISPLAY to give the browser and agent-browser when the shell has
                                  none (e.g. :99)
   AGY_AT_HOME_AGENT_BROWSER      the agent-browser command (default "agent-browser")
+  AGY_AT_HOME_DRIVER             what drives the page: agent-browser (default, any Chromium browser
+                                 over CDP) or ardia (the Ardia browser through its own `ardia browse`
+                                 command; no debugging port, uses Ardia's own windows and logins)
+  AGY_AT_HOME_ARDIA              the ardia command (default "ardia")
+  AGY_AT_HOME_ARDIA_DATA_DIR     the folder holding ArdiaControl.json (default: found automatically)
   AGY_AT_HOME_STRIP_PROXY        set to 1 to remove http(s)_proxy variables from browser/health calls
   AGY_AT_HOME_SKIP_SERVER_CHECK  set to 1 to skip the MCP server health check before opening a chat
 
@@ -77,6 +82,7 @@ CDP_PORT = int(os.environ.get("AGY_AT_HOME_CDP_PORT", "9226"))
 PROFILE = profile_dir()
 BROWSER_ARGS = shlex.split(os.environ.get("AGY_AT_HOME_BROWSER_ARGS", ""))
 AGENT_BROWSER = shlex.split(os.environ.get("AGY_AT_HOME_AGENT_BROWSER", "agent-browser"))
+ARDIA = shlex.split(os.environ.get("AGY_AT_HOME_ARDIA", "ardia"))
 ACCOUNT = os.environ.get("AGY_AT_HOME_ACCOUNT", "")
 CONNECTOR = os.environ.get("AGY_AT_HOME_CONNECTOR", "AGY at Home")   # the connector's menu item
 CONNECTOR_TYPED = "@" + (CONNECTOR.split()[0] if CONNECTOR.split() else CONNECTOR)
@@ -319,17 +325,146 @@ def alive(s: dict, now: float) -> bool:
 # ---------------------------------------------------------------- browser
 
 
+def driver() -> str:
+    """The page driver: AGY_AT_HOME_DRIVER, read each time so `browser use` takes effect at once."""
+    return (os.environ.get("AGY_AT_HOME_DRIVER") or "agent-browser").strip().lower()
+
+
+def using_ardia() -> bool:
+    return driver() == "ardia"
+
+
+def _ardia_port_mode() -> bool:
+    """`ardia --port N` drives a plain DevTools port instead of the Ardia app (Ardia's testing mode)."""
+    return any(a == "--port" or a.startswith("--port=") for a in ARDIA)
+
+
+def ardia_data_dir(env: "dict[str, str] | None" = None) -> str | None:
+    """The folder with ArdiaControl.json, which `ardia browse` needs to reach the running Ardia.
+    On Linux, Ardia writes it into its Chromium folder while `ardia browse` looks in ~/.config/ardia,
+    so find it rather than rely on the CLI's default."""
+    env = os.environ if env is None else env
+    for raw in (env.get("AGY_AT_HOME_ARDIA_DATA_DIR"), env.get("ARDIA_DATA_DIR")):
+        if raw and raw.strip():
+            return str(Path(raw.strip()).expanduser())
+    data = Path(env.get("XDG_DATA_HOME") or Path.home() / ".local/share")
+    conf = Path(env.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    for d in (data / "ardia-gpui/Chromium", conf / "ardia", data / "ardia-gpui",
+              Path.home() / "Library/Application Support/Ardia"):
+        if (d / "ArdiaControl.json").is_file():
+            return str(d)
+    return None
+
+
+def ardia_browse_base(session: str) -> list[str]:
+    cmd = [*ARDIA, "browse"]
+    if not _ardia_port_mode():
+        dd = ardia_data_dir()
+        if dd:
+            cmd += ["--data-dir", dd]
+    return cmd + ["--session", session]
+
+
+def ardia_app() -> str | None:
+    """The Ardia app launcher (not the `ardia` CLI, which never starts a browser)."""
+    configured = (os.environ.get("AGY_AT_HOME_BROWSER") or "").strip()
+    cands = [configured] if configured else []
+    running = _ardia_exe()                  # Ardia installed under another prefix: its own launcher
+    if running:
+        cands.append(os.path.join(os.path.dirname(running), "ardia-launch"))
+    cands += ["/usr/lib/ardia/ardia-launch", "/opt/ardia/lib/ardia/ardia-launch", "/usr/bin/ardia",
+              "/usr/local/bin/ardia", "/opt/ardia/bin/ardia"]
+    for c in cands:
+        path = shutil.which(os.path.expanduser(c))
+        if path and is_ardia_app(path):
+            return path
+    return None
+
+
+def is_ardia_app(path: str) -> bool:
+    """Ardia's launcher: lib/ardia/ardia-launch, or the bin/ardia script that execs it."""
+    real = os.path.realpath(path)
+    if os.path.basename(real) == "ardia-launch" or real.endswith("/lib/ardia/ardia"):
+        return True
+    try:
+        with open(real, "rb") as f:
+            head = f.read(4096)
+    except OSError:
+        return False
+    return head.startswith(b"#!") and b"ardia-launch" in head
+
+
+def ardia_up() -> tuple[bool, str]:
+    """(reachable, message): whether the ardia command can control a running Ardia."""
+    if _ardia_port_mode():
+        return True, ""
+    try:
+        r = subprocess.run([*ARDIA, "windows", "--json"], capture_output=True, text=True, timeout=30,
+                           cwd="/tmp", env=_env())
+    except FileNotFoundError:
+        return False, f"{ARDIA[0]} not found (install Ardia and turn on Settings > Plugins > Command Line)"
+    except subprocess.TimeoutExpired:
+        return False, "Ardia didn't answer (if it asks whether the ardia command may control it, allow it)"
+    return r.returncode == 0, (r.stderr or r.stdout).strip()
+
+
+def _strip_untrusted(text: str) -> str:
+    """`ardia browse` wraps page content in <<<UNTRUSTED_PAGE_CONTENT ...>>> marker lines."""
+    return "\n".join(l for l in text.splitlines() if not re.match(r"\s*<<<(END_)?UNTRUSTED_PAGE_CONTENT\b", l))
+
+
 class Browser:
     def __init__(self, project: Path | None = None, *, session: str | None = None):
         sess = session or browser_session(project if project is not None else Path.cwd())
-        self.base = AGENT_BROWSER + ["--session", sess, "--cdp", str(CDP_PORT), "--pin-tab"]
+        self.ardia = using_ardia()
+        self.name = "ardia browse" if self.ardia else "agent-browser"
+        if self.ardia:
+            self.base = ardia_browse_base(sess)
+        else:
+            self.base = AGENT_BROWSER + ["--session", sess, "--cdp", str(CDP_PORT), "--pin-tab"]
 
     def run(self, *args: str, check: bool = True, timeout: int = 60) -> str:
-        r = subprocess.run(self.base + list(args), capture_output=True, text=True, timeout=timeout,
-                           cwd="/tmp", env=_env())
+        argv = list(args)
+        if self.ardia and len(argv) == 3 and argv[0] == "type":
+            # Ardia's `type` puts the text in without the key events Gemini's @ menu listens for (and
+            # repeated it); `keyboard type` sends real keystrokes to the focused element.
+            self.run("focus", argv[1], check=check, timeout=timeout)
+            argv = ["keyboard", "type", argv[2]]
+        if self.ardia:
+            # Ardia's snapshot answers "no changes since your snapshot" or trims it to the main
+            # content unless --full; actions report what changed unless --no-changes.
+            if argv and argv[0] == "snapshot" and "--full" not in argv:
+                argv.append("--full")
+            if argv and argv[0] not in ("snapshot", "eval", "--json", "get", "tab", "close", "wait"):
+                argv.append("--no-changes")
+        r = self._exec(argv, timeout)
+        # While Gemini's scripts keep a tab busy, Ardia gives up on it after 3 s (page_busy) without
+        # acting, so the command is safe to repeat. `tab new` is left to open_tab, which checks first.
+        tries = 0
+        while self.ardia and r.returncode != 0 and "page_busy" in (r.stderr + r.stdout) \
+                and argv[:2] != ["tab", "new"] and tries < 10:
+            tries += 1
+            time.sleep(2)
+            r = self._exec(argv, timeout)
         if check and r.returncode != 0:
-            raise RuntimeError(f"agent-browser {' '.join(args[:2])}: {(r.stderr or r.stdout).strip()}")
-        return r.stdout.strip()
+            raise RuntimeError(f"{self.name} {' '.join(args[:2])}: {(r.stderr or r.stdout).strip()}")
+        out = r.stdout.strip()
+        return _strip_untrusted(out) if self.ardia else out
+
+    def _exec(self, argv: list[str], timeout: int) -> subprocess.CompletedProcess:
+        read_only = (argv[:1] in (["snapshot"], ["eval"], ["get"]) or argv[:2] in (["--json", "eval"], ["--json", "tab"]))
+        for attempt in range(2 if self.ardia and read_only else 1):
+            try:
+                return subprocess.run(self.base + argv, capture_output=True, text=True, timeout=timeout,
+                                      cwd="/tmp", env=_env())
+            except subprocess.TimeoutExpired:
+                # With several Gemini tabs generating at once, Ardia can be slow to answer for a while;
+                # a read can simply be asked again.
+                if self.ardia and read_only and attempt == 0:
+                    log(f"{self.name} {' '.join(argv[:2])} took over {timeout}s; trying once more")
+                    continue
+                raise RuntimeError(f"{self.name} {' '.join(argv[:2])}: no answer in {timeout}s") from None
+        raise AssertionError("unreachable")
 
     def wait_fn(self, js: str, timeout_ms: int) -> None:
         # A freshly opened or navigating tab briefly has no JS context; retry through that.
@@ -342,15 +477,99 @@ class Browser:
                 return
             err = (r.stderr or r.stdout).strip()
             if "execution context" not in err or time.time() >= end:
-                raise RuntimeError(f"agent-browser wait --fn: {err}")
+                raise RuntimeError(f"{self.name} wait --fn: {err}")
             time.sleep(1)
 
     def eval(self, js: str):
+        if self.ardia:
+            # Text output wraps page values in untrusted-content markers; --json gives the value itself.
+            out = self.run("--json", "eval", js, check=False)
+            try:
+                res = json.loads(out)
+            except ValueError:
+                return None
+            data = res.get("data") if isinstance(res, dict) and res.get("success") else None
+            return data.get("result") if isinstance(data, dict) else None
         out = self.run("eval", js, check=False)
         try:
             return json.loads(out)
         except ValueError:
             return None
+
+    def open_tab(self, url: str) -> None:
+        """A new tab for this session (agent-browser: the pinned tab; Ardia: a tab of its own). Ardia opens
+        session tabs in the background unless --show, and Gemini leaves out its top bar (with the mode
+        picker) until the tab has been shown."""
+        if not self.ardia:
+            self.run("tab", "new", url)
+            return
+        if _ardia_port_mode():
+            self.run("tab", "new", "--show", url)
+            return
+        # `tab new --show` waits for the window manager to confirm the switch, which some desktops
+        # (Xvfb without one) never do, and a busy Gemini page can make it fail without a tab. So open
+        # the tab in the background, then switch to it through Ardia's own control socket.
+        for attempt in range(2):
+            try:
+                self.run("tab", "new", url)
+                break
+            except RuntimeError as e:
+                # A busy page (Gemini still loading, often while another chat loads too) can make the
+                # command give up while the tab is still on its way: look for it before trying again.
+                if "page_busy" not in str(e):
+                    raise
+                if self._wait_own_tab(10):
+                    break
+                if attempt:
+                    raise
+        for _ in range(8):                       # the app reports a new tab a moment later
+            if self._ardia_activate():
+                return
+            time.sleep(1)
+        log("couldn't switch Ardia to the chat tab; Gemini may hide its mode picker until it's shown")
+
+    def _wait_own_tab(self, seconds: int) -> bool:
+        for _ in range(seconds):
+            if self._own_tabs():
+                return True
+            time.sleep(1)
+        return False
+
+    def _own_tabs(self) -> list[dict]:
+        try:
+            listed = json.loads(self.run("--json", "tab", "list", check=False) or "{}")
+        except ValueError:
+            return []
+        return [t for t in (listed.get("data") or {}).get("tabs", []) if t.get("openedBySession")]
+
+    def _ardia_activate(self) -> bool:
+        try:
+            mine = self._own_tabs()
+            targets = [t.get("targetId") for t in mine if t.get("targetId")]
+            urls = [t.get("url") for t in mine if t.get("url")]
+            r = subprocess.run([*ARDIA, "windows", "--json"], capture_output=True, text=True, timeout=30,
+                               cwd="/tmp", env=_env())
+            windows = json.loads(r.stdout or "[]")
+        except (ValueError, OSError, subprocess.SubprocessError):
+            return False
+        tabs = [t for w in windows if isinstance(w, dict) for t in w.get("tabs", [])]
+        ids = [t.get("id") for t in tabs if t.get("targetId") and t.get("targetId") in targets]
+        if not ids:
+            # The app reports no target for a tab that was never shown: match the session tab's URL
+            # (newest last). Switching to the wrong tab only changes what's on screen.
+            ids = [t.get("id") for t in tabs if not t.get("targetId") and t.get("url") in urls and not t.get("active")]
+        if not ids:
+            return False
+        r = subprocess.run([*ARDIA, "call", "activate_tab", "-p", f"tab={ids[-1]}"], capture_output=True,
+                           text=True, timeout=30, cwd="/tmp", env=_env())
+        return r.returncode == 0
+
+    def close_tabs(self) -> None:
+        """Close the tab(s) this session opened, never anyone else's."""
+        if self.ardia:
+            self.run("close", check=False)
+        else:
+            self.run("tab", "close", check=False)
 
     def try_ref(self, pattern: str, tries: int = 2, delay: float = 0.5) -> str | None:
         for i in range(tries):
@@ -410,6 +629,8 @@ def cdp_up() -> bool:
 
 
 def ensure_browser() -> None:
+    if using_ardia():
+        return ensure_ardia()
     if cdp_up():
         return
     binary = browser_binary()
@@ -435,6 +656,67 @@ def ensure_browser() -> None:
         time.sleep(1)
     raise RuntimeError("Browser didn't come up on the debugging port (see AGY_AT_HOME_BROWSER, "
                        f"AGY_AT_HOME_BROWSER_ARGS, AGY_AT_HOME_DISPLAY; log: {BROWSER_LOG})")
+
+
+def ensure_ardia() -> None:
+    """Make sure a running Ardia lets the ardia command control it, starting the app if needed."""
+    ok, msg = ardia_up()
+    if ok:
+        return
+    if "control" in msg.lower() and "off" in msg.lower() and _ardia_running():
+        raise RuntimeError('Ardia is running but "Let the ardia command control Ardia" is off: turn on '
+                           "Settings > Plugins > Command Line in Ardia")
+    if not _ardia_running():
+        app = ardia_app()
+        if not app:
+            raise RuntimeError("Ardia isn't running and its app wasn't found (set AGY_AT_HOME_BROWSER to "
+                               "Ardia's launcher, e.g. /usr/bin/ardia, or start Ardia yourself)")
+        log("starting Ardia")
+        err = _browser_log()
+        try:
+            subprocess.Popen([app], env=_env(), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=err, start_new_session=True, cwd=str(Path.home()))
+        finally:
+            os.close(err)
+    for _ in range(45):
+        ok, msg = ardia_up()
+        if ok:
+            return
+        time.sleep(1)
+    raise RuntimeError(f"couldn't reach Ardia through the ardia command: {msg or 'no answer'} "
+                       '(turn on Settings > Plugins > Command Line, and allow the ardia command when Ardia asks)')
+
+
+def _ardia_exe() -> str | None:
+    """The running Ardia browser's executable (…/lib/ardia/ardia), if Ardia is running."""
+    try:
+        procs = list(Path("/proc").iterdir())
+    except OSError:
+        return None
+    for entry in procs:
+        if not entry.name.isdigit():
+            continue
+        try:
+            exe = os.path.realpath(entry / "exe")
+        except OSError:
+            continue
+        if exe.endswith("/lib/ardia/ardia"):
+            return exe
+    return None
+
+
+def _ardia_running() -> bool:
+    return _ardia_exe() is not None
+    for entry in procs:
+        if not entry.name.isdigit():
+            continue
+        try:
+            exe = os.path.realpath(entry / "exe")
+        except OSError:
+            continue
+        if exe.endswith("/lib/ardia/ardia"):
+            return True
+    return False
 
 
 class OutsideSandboxError(BridgeError):
@@ -713,6 +995,9 @@ def check_account(br: Browser, account: str) -> str:
 def detect_signed_in_account(session: str = "agyh-setup") -> str | None:
     """Read the signed-in Google account email from the current Gemini tab (no new tab, no clicks)."""
     br = Browser(session=session)
+    if br.ardia:
+        # An Ardia session never uses the tab you're looking at until it's picked (read only here).
+        br.run("tab", "active", check=False)
     js = ('location.hostname === "accounts.google.com" ? "__SIGNIN__" : '
           '[...document.querySelectorAll("a[aria-label^=\\"Google Account\\"]")]'
           '.map(a=>a.getAttribute("aria-label")).join(" ")')
@@ -869,12 +1154,47 @@ def select_best_mode(br: Browser, account: str) -> str:
     return current
 
 
+@contextmanager
+def _front_tab(br: Browser):
+    """Ardia only delivers clicks and typing to the tab it's showing, and one window shows one tab, so
+    chats take turns while they set up and send. Reading the page works in the background."""
+    if not getattr(br, "ardia", False):
+        yield
+        return
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    with open(CACHE_DIR / "ardia-front-tab.lock", "a") as f:
+        start = time.time()
+        while True:
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if time.time() - start > 600:
+                    raise RuntimeError("another chat has held Ardia's front tab for 10 minutes")
+                time.sleep(0.5)
+        if time.time() - start > 1:
+            log(f"waited {time.time() - start:.0f}s for another chat to finish setting up in Ardia")
+        try:
+            yield
+        finally:
+            fcntl.flock(f, fcntl.LOCK_UN)
+
+
+def _takes_front_tab(fn):
+    def wrapper(br: Browser, *args, **kwargs):
+        with _front_tab(br):
+            return fn(br, *args, **kwargs)
+    wrapper.__name__, wrapper.__doc__ = fn.__name__, fn.__doc__
+    return wrapper
+
+
+@_takes_front_tab
 def start_chat(br: Browser, project: Path, qid: str, question: str, window: int, model: str | None,
                task: bool = False, account: str = ACCOUNT, connector: str | None = None) -> str:
     connector = connector or CONNECTOR
     ensure_browser()
-    br.run("tab", "close", check=False)            # the previous session's tab, if any
-    br.run("tab", "new", chat_url(account))
+    br.close_tabs()                                # the previous session's tab, if any
+    br.open_tab(chat_url(account))
     br.wait_fn('!!document.querySelector(".ql-editor") || location.hostname === "accounts.google.com"', 30000)
     wait_page_loaded(br)
     shown_email = check_account(br, account)
@@ -954,57 +1274,58 @@ def probe_account(account: str | None = None, connector: str | None = None) -> d
     connector = connector or CONNECTOR
     ensure_browser()
     br = Browser(session="agyh-probe")
-    br.run("tab", "new", chat_url(account))
-    try:
-        br.wait_fn('!!document.querySelector(".ql-editor") || location.hostname === "accounts.google.com"', 30000)
-        wait_page_loaded(br)
-        shown_account = check_account(br, account)
-        url = br.run("get", "url", check=False)
-        m_prefix = re.match(r"(https://[^/]+/u/\d+)", url) or re.match(r"(https://[^/]+)", url)
-        url_prefix = m_prefix.group(1) if m_prefix else "https://gemini.google.com"
+    with _front_tab(br):
+        br.open_tab(chat_url(account))
+        try:
+            br.wait_fn('!!document.querySelector(".ql-editor") || location.hostname === "accounts.google.com"', 30000)
+            wait_page_loaded(br)
+            shown_account = check_account(br, account)
+            url = br.run("get", "url", check=False)
+            m_prefix = re.match(r"(https://[^/]+/u/\d+)", url) or re.match(r"(https://[^/]+)", url)
+            url_prefix = m_prefix.group(1) if m_prefix else "https://gemini.google.com"
 
-        modes: dict[str, bool] = {"auto": True, "fast": False, "deep": False, "code": False}
-        if br.try_ref(r'button "Open mode picker', tries=10, delay=1.0):
-            initial = _read_picker_mode(br.run("snapshot", "-i"))
-            labels: dict[str, str] = {}
-            for key in ("fast", "deep", "code"):
-                ok, label, _ = _select_mode(br, MODELS[key])
-                modes[key] = ok
-                if ok:
-                    labels[key] = label
-            # Leave the picker as the user had it
-            back = next((k for k, lbl in labels.items() if lbl.lower() == initial.lower()), None)
-            back = back or next((k for k in MODELS if MODELS[k].lower() == initial.lower()), "auto")
-            _select_mode(br, MODELS[back])
+            modes: dict[str, bool] = {"auto": True, "fast": False, "deep": False, "code": False}
+            if br.try_ref(r'button "Open mode picker', tries=10, delay=1.0):
+                initial = _read_picker_mode(br.run("snapshot", "-i"))
+                labels: dict[str, str] = {}
+                for key in ("fast", "deep", "code"):
+                    ok, label, _ = _select_mode(br, MODELS[key])
+                    modes[key] = ok
+                    if ok:
+                        labels[key] = label
+                # Leave the picker as the user had it
+                back = next((k for k, lbl in labels.items() if lbl.lower() == initial.lower()), None)
+                back = back or next((k for k in MODELS if MODELS[k].lower() == initial.lower()), "auto")
+                _select_mode(br, MODELS[back])
 
-        # Setup reports this once, so give the switch the full wait even if we've seen no Task mode before
-        task_mode = bool(find_task_toggle(br, shown_account or account, wait_s=TASK_TOGGLE_WAIT))
+            # Setup reports this once, so give the switch the full wait even if we've seen no Task mode before
+            task_mode = bool(find_task_toggle(br, shown_account or account, wait_s=TASK_TOGGLE_WAIT))
 
-        has_connector = False
-        box = br.try_ref(r'textbox "Enter a prompt for Gemini"', tries=3, delay=0.5)
-        if box:
-            connector_typed = "@" + (connector.split()[0] if connector.split() else connector)
-            br.run("click", box)
-            br.run("press", "Control+a")
-            br.run("press", "Backspace")
-            br.run("type", box, connector_typed)
-            br.run("wait", "1500")
-            conn_ref, _ = _find_connector_item(br, connector, tries=3, delay=0.5)
-            has_connector = bool(conn_ref)
-            br.run("press", "Escape", check=False)
-            br.run("click", box, check=False)
-            br.run("press", "Control+a", check=False)
-            br.run("press", "Backspace", check=False)
+            has_connector = False
+            box = br.try_ref(r'textbox "Enter a prompt for Gemini"', tries=3, delay=0.5)
+            if box:
+                connector_typed = "@" + (connector.split()[0] if connector.split() else connector)
+                br.run("click", box)
+                br.run("press", "Control+a")
+                br.run("press", "Backspace")
+                br.run("type", box, connector_typed)
+                br.run("wait", "1500")
+                conn_ref, _ = _find_connector_item(br, connector, tries=3, delay=0.5)
+                has_connector = bool(conn_ref)
+                br.run("press", "Escape", check=False)
+                br.run("click", box, check=False)
+                br.run("press", "Control+a", check=False)
+                br.run("press", "Backspace", check=False)
 
-        return {
-            "account": shown_account,
-            "modes": modes,
-            "task_mode": task_mode,
-            "connector": has_connector,
-            "url_prefix": url_prefix,
-        }
-    finally:
-        br.run("tab", "close", check=False)
+            return {
+                "account": shown_account,
+                "modes": modes,
+                "task_mode": task_mode,
+                "connector": has_connector,
+                "url_prefix": url_prefix,
+            }
+        finally:
+            br.close_tabs()
 
 
 # ---------------------------------------------------------------- main

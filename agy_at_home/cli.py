@@ -449,13 +449,14 @@ Exit codes:
 HELP_BROWSER = """Usage:
   agy-at-home browser [show]
   agy-at-home browser list
-  agy-at-home browser use NAME|PATH [--no-restart]
+  agy-at-home browser use NAME|PATH|ardia [--no-restart]
   agy-at-home browser reset [--no-restart]
   agy-at-home browser open [URL]
   agy-at-home browser restart
   agy-at-home browser stop
 
-Inspect and control the Chromium-based browser used by AGY at Home.
+Inspect and control the browser used by AGY at Home: a Chromium-based browser driven
+by agent-browser over CDP, or Ardia driven by its own `ardia browse` command.
 
 Subcommands:
   show                  show the running browser (and the configured one, if it differs),
@@ -463,12 +464,15 @@ Subcommands:
   list                  list installed Chromium-based browsers and mark the one in use
   use NAME|PATH         save AGY_AT_HOME_BROWSER and restart the bridge browser with it
                         (skipped while a chat is running, or with --no-restart)
-  reset                 unset AGY_AT_HOME_BROWSER (back to auto-detect), restarting likewise
+                        `use ardia` sets AGY_AT_HOME_DRIVER=ardia: chats run in Ardia, with
+                        its windows and Google sign-in, and no debugging port
+  reset                 unset AGY_AT_HOME_BROWSER and AGY_AT_HOME_DRIVER (back to
+                        auto-detect and agent-browser), restarting likewise
   open [URL]            start the bridge browser if needed and open URL in a new tab
                         (default: https://gemini.google.com)
   restart               stop and restart the bridge browser
   stop                  stop only the browser started by AGY at Home (refuses to kill
-                        an externally attached browser)
+                        an externally attached browser, or Ardia)
 
 A new browser can't read the old one's saved Google login: if Gemini shows you signed
 out after switching, run `agy-at-home browser open` and sign in again.
@@ -477,6 +481,7 @@ Examples:
   agy-at-home browser
   agy-at-home browser list
   agy-at-home browser use brave-browser
+  agy-at-home browser use ardia
   agy-at-home browser open
   agy-at-home browser restart
 
