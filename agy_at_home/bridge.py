@@ -817,7 +817,7 @@ def check_mcp_server() -> None:
 
 
 def _read_picker_mode(snap: str) -> str:
-    m = re.search(r'button "Open mode picker, currently ([^"]+)"', snap)
+    m = re.search(r'button "(?:Open mode picker, currently |Selected model: )([^"]+)"', snap)
     return m.group(1).strip() if m else ""
 
 
@@ -871,13 +871,13 @@ def _dismiss_upgrade_modal(br: Browser, not_now_ref: str | None = None) -> None:
 
 def _select_mode(br: Browser, want: str, alias: str | None = None) -> tuple[bool, str, bool]:
     """Select `want` in the mode picker. Returns (matched, final_mode, asked_upgrade)."""
-    br.ref(r'button "Open mode picker')
+    br.ref(r'button "(?:Open mode picker|Selected model:)')
     snap = br.run("snapshot", "-i")
     current = _read_picker_mode(snap)
     if _mode_matches(current, want, alias):
         return True, current, False
 
-    br.run("click", br.ref(r'button "Open mode picker'))
+    br.run("click", br.ref(r'button "(?:Open mode picker|Selected model:)'))
     br.run("wait", "600")
     # The picker button shows the model's name once a mode is picked on paid accounts ("Gemini Neon"),
     # and the menu item carries it after the mode label ("Deeper analysis 4 Neon"): accept either.
@@ -1119,7 +1119,7 @@ def find_task_toggle(br: Browser, account: str = "", wait_s: int | None = None) 
     if wait_s is None:
         wait_s = TASK_TOGGLE_KNOWN_ABSENT_WAIT if known is False else TASK_TOGGLE_WAIT
     tries = max(1, int(wait_s))         # one look a second
-    ref = br.try_ref(r'button "Task"', tries=tries, delay=1.0)
+    ref = br.try_ref(r'(?:button|tab) "Task"', tries=tries, delay=1.0)
     if ref:
         if known is not True:
             _remember_task_mode(account, True)
@@ -1195,7 +1195,7 @@ def start_chat(br: Browser, project: Path, qid: str, question: str, window: int,
     ensure_browser()
     br.close_tabs()                                # the previous session's tab, if any
     br.open_tab(chat_url(account))
-    br.wait_fn('!!document.querySelector(".ql-editor") || location.hostname === "accounts.google.com"', 30000)
+    br.wait_fn('!!document.querySelector(".ql-editor,[role=\\"textbox\\"][aria-label=\\"Ask Gemini\\"],[role=\\"textbox\\"][aria-label=\\"Enter a prompt for Gemini\\"]") || location.hostname === "accounts.google.com"', 30000)
     wait_page_loaded(br)
     shown_email = check_account(br, account)
     if account:
@@ -1225,7 +1225,7 @@ def start_chat(br: Browser, project: Path, qid: str, question: str, window: int,
         if task_btn:
             br.run("click", task_btn)
             # The editor cycles the placeholder ("Describe task" / "Try @ for more"), so prefer the toggle state
-            br.wait_fn('[...document.querySelectorAll("button[aria-pressed=true]")].some(b => b.innerText.trim() === "Task") || '
+            br.wait_fn('[...document.querySelectorAll("button[aria-pressed=true],[role=\"tab\"][aria-selected=\"true\"]")].some(b => b.innerText.trim() === "Task") || '
                        '/describe (a )?task/i.test(document.querySelector(".ql-editor")?.dataset.placeholder || "")', 15000)
             log("mode: Task")
         elif _task_mode_known(shown_email or account):
@@ -1238,7 +1238,7 @@ def start_chat(br: Browser, project: Path, qid: str, question: str, window: int,
         body = " ".join((dlg.get("text") or "").split())[:300]
         detail = f"{heading}: {body}" if heading and not body.startswith(heading) else (body or heading or "unknown dialog")
         raise RuntimeError(f"A dialog is covering the Gemini page: {detail}")
-    box = br.ref(r'textbox "Enter a prompt for Gemini"')
+    box = br.ref(r'textbox "(?:Enter a prompt for Gemini|Ask Gemini)"')
     br.run("click", box)
     br.run("press", "Control+a")
     br.run("press", "Backspace")
@@ -1277,7 +1277,7 @@ def probe_account(account: str | None = None, connector: str | None = None) -> d
     with _front_tab(br):
         br.open_tab(chat_url(account))
         try:
-            br.wait_fn('!!document.querySelector(".ql-editor") || location.hostname === "accounts.google.com"', 30000)
+            br.wait_fn('!!document.querySelector(".ql-editor,[role=\\"textbox\\"][aria-label=\\"Ask Gemini\\"],[role=\\"textbox\\"][aria-label=\\"Enter a prompt for Gemini\\"]") || location.hostname === "accounts.google.com"', 30000)
             wait_page_loaded(br)
             shown_account = check_account(br, account)
             url = br.run("get", "url", check=False)
@@ -1285,7 +1285,7 @@ def probe_account(account: str | None = None, connector: str | None = None) -> d
             url_prefix = m_prefix.group(1) if m_prefix else "https://gemini.google.com"
 
             modes: dict[str, bool] = {"auto": True, "fast": False, "deep": False, "code": False}
-            if br.try_ref(r'button "Open mode picker', tries=10, delay=1.0):
+            if br.try_ref(r'button "(?:Open mode picker|Selected model:)', tries=10, delay=1.0):
                 initial = _read_picker_mode(br.run("snapshot", "-i"))
                 labels: dict[str, str] = {}
                 for key in ("fast", "deep", "code"):
@@ -1302,7 +1302,7 @@ def probe_account(account: str | None = None, connector: str | None = None) -> d
             task_mode = bool(find_task_toggle(br, shown_account or account, wait_s=TASK_TOGGLE_WAIT))
 
             has_connector = False
-            box = br.try_ref(r'textbox "Enter a prompt for Gemini"', tries=3, delay=0.5)
+            box = br.try_ref(r'textbox "(?:Enter a prompt for Gemini|Ask Gemini)"', tries=3, delay=0.5)
             if box:
                 connector_typed = "@" + (connector.split()[0] if connector.split() else connector)
                 br.run("click", box)
