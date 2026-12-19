@@ -233,12 +233,13 @@ agy-at-home config edit
 agy-at-home browser [show|list|use|reset|open|restart|stop]
 ```
 
-Inspects and controls the Chromium-based browser used by the bridge.
+Inspects and controls the browser used by the bridge: a Chromium-based browser driven by `agent-browser`, or [Ardia](setup.md#ardia) driven by its own `ardia browse` command.
 
 - `browser` / `browser show`: shows the browser that is actually running (read from the process, since Brave and others report themselves as "Chrome"), the configured one if it differs, the profile directory, CDP port, and whether it is running.
 - `browser list`: lists installed Chromium-based browsers on `PATH` and marks the one in use.
 - `browser use NAME|PATH [--no-restart]`: checks the executable exists, saves `AGY_AT_HOME_BROWSER`, and restarts the bridge browser with it. It doesn't restart while a chat is running (run `browser restart` afterwards), with `--no-restart`, or when the browser on the port wasn't started by AGY at Home. Running agents (T3 Code, Zed) use the new browser from their next chat. A new browser can't read the old one's saved Google login, so you may need `browser open` to sign in again.
-- `browser reset`: removes `AGY_AT_HOME_BROWSER` (returns to auto-detect).
+- `browser use ardia` (or the path to Ardia's launcher): sets `AGY_AT_HOME_DRIVER=ardia` and `AGY_AT_HOME_BROWSER` to Ardia's launcher. Chats then run in Ardia through `ardia browse`; sign in to Google there with `browser open`. `show`, `list`, `status` and `doctor` describe Ardia, and `stop` and `restart` leave it alone.
+- `browser reset`: removes `AGY_AT_HOME_BROWSER` and `AGY_AT_HOME_DRIVER` (returns to auto-detect and `agent-browser`).
 - `browser open [URL]`: starts the bridge browser if needed and opens `URL` (default `https://gemini.google.com`) in a new tab, e.g. to sign in again.
 - `browser stop`: stops only the browser started by AGY at Home (matching its profile directory and CDP port). Refuses to kill a browser it did not start (externally attached).
 - `browser restart`: stops the AGY at Home bridge browser and starts it again (refuses to kill an externally attached browser).
@@ -249,6 +250,7 @@ Inspects and controls the Chromium-based browser used by the bridge.
 agy-at-home browser
 agy-at-home browser list
 agy-at-home browser use brave-browser
+agy-at-home browser use ardia
 agy-at-home browser open
 agy-at-home browser restart
 ```

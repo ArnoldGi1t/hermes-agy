@@ -4,6 +4,12 @@
 
 > Not affiliated with or endorsed by Google. "AGY" here is only this project's name.
 
+> [!WARNING]
+> **Use at your own risk.** AGY at Home drives the Gemini web app with automation. That's a legal gray area and may go against Google's terms, so Google could limit, suspend or ban the Google account you use with it. Proceed with caution.
+>
+> - Don't want to risk your main account? Add a throwaway Google account as a family member of your Google AI Pro plan (family members share the plan's Gemini limits) and sign in with that account here.
+> - Use a different browser from your everyday one (for example Chromium or [Ardia](docs/setup.md#ardia) when you browse in Chrome), so the two don't interfere with each other.
+
 ## How it works
 
 ```
@@ -204,13 +210,16 @@ Settings live in `~/.config/agy-at-home/config` as `KEY=VALUE` lines, or in the 
 | `AGY_AT_HOME_BROWSER_ARGS` | | Extra browser flags (space-separated) |
 | `AGY_AT_HOME_DISPLAY` | | X display for the browser (for example `:99` on headless servers) |
 | `AGY_AT_HOME_AGENT_BROWSER` | `agent-browser` | `agent-browser` command |
+| `AGY_AT_HOME_DRIVER` | `agent-browser` | `ardia` drives the [Ardia](https://ardia.dev) browser with its own `ardia browse` command |
 | `AGY_AT_HOME_STRIP_PROXY` | off | Set to `1` to clear `http(s)_proxy` before launching the browser |
 
 Server settings live separately in `~/.config/agy-at-home/server.env`. See [docs/server.md](docs/server.md).
 
 ### Choosing the browser
 
-No browser is bundled. AGY at Home drives any installed Chromium-based browser (Chrome, Chromium, Brave, Edge, Vivaldi, and others like Ardia) over the Chrome DevTools Protocol (CDP) using `agent-browser`. Firefox and Safari are not supported because they do not speak CDP.
+No browser is bundled. AGY at Home drives any installed Chromium-based browser (Chrome, Chromium, Brave, Edge, Vivaldi, and others) over the Chrome DevTools Protocol (CDP) using `agent-browser`. Firefox and Safari are not supported because they do not speak CDP.
+
+[Ardia](https://ardia.dev) is supported directly through its own CLI, with no debugging port: turn on **Settings > Plugins > Command Line** in Ardia, then run `agy-at-home browser use ardia` and `agy-at-home browser open` to sign in. See [Ardia in docs/setup.md](docs/setup.md#ardia).
 
 Pick a browser without editing files directly:
 
@@ -226,7 +235,7 @@ To attach to a browser you start yourself, launch it with a separate profile and
 google-chrome --remote-debugging-port=9226 --user-data-dir="$HOME/.config/agy-at-home/browser-profile"
 ```
 
-Once a browser is listening on `AGY_AT_HOME_CDP_PORT` (default `9226`), `setup`, `doctor`, and `ask` attach to it automatically. For all browser settings (`AGY_AT_HOME_BROWSER`, `AGY_AT_HOME_BROWSER_ARGS`, `AGY_AT_HOME_BROWSER_PROFILE`, `AGY_AT_HOME_CDP_PORT`, `AGY_AT_HOME_AGENT_BROWSER`) and browsers with their own agent CLI (such as Ardia), see [Choosing the browser in docs/setup.md](docs/setup.md#choosing-the-browser).
+Once a browser is listening on `AGY_AT_HOME_CDP_PORT` (default `9226`), `setup`, `doctor`, and `ask` attach to it automatically. For all browser settings (`AGY_AT_HOME_BROWSER`, `AGY_AT_HOME_BROWSER_ARGS`, `AGY_AT_HOME_BROWSER_PROFILE`, `AGY_AT_HOME_CDP_PORT`, `AGY_AT_HOME_AGENT_BROWSER`, `AGY_AT_HOME_DRIVER`) and Ardia, see [Choosing the browser in docs/setup.md](docs/setup.md#choosing-the-browser).
 
 ## Limits
 

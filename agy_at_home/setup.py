@@ -389,7 +389,19 @@ def _check_systemd_user() -> tuple[bool, str]:
     return True, "systemd user session active"
 
 
+def _ardia_driver() -> bool:
+    from agy_at_home import bridge
+    return bridge.using_ardia()
+
+
 def _check_agent_browser() -> tuple[bool, str]:
+    from agy_at_home import bridge
+    if bridge.using_ardia():
+        cli = shutil.which(bridge.ARDIA[0])
+        if not cli:
+            return False, (f"{bridge.ARDIA[0]} not found on PATH (AGY_AT_HOME_DRIVER=ardia; turn on "
+                           "Settings > Plugins > Command Line in Ardia)")
+        return True, f"page driver: ardia browse ({cli})"
     ab = shutil.which(config.AGENT_BROWSER[0])
     if not ab:
         return False, f"{config.AGENT_BROWSER[0]} not found on PATH"
@@ -401,6 +413,16 @@ def _check_agent_browser() -> tuple[bool, str]:
 
 
 def _check_browser() -> tuple[bool, str]:
+    from agy_at_home import bridge
+    if bridge.using_ardia():
+        if bridge._ardia_port_mode():
+            return True, f"Browser: Ardia's driver on a debugging port ({' '.join(bridge.ARDIA)})"
+        app = bridge.ardia_app()
+        if bridge._ardia_running():
+            return True, "Browser: Ardia (running)"
+        if app:
+            return True, f"Browser: Ardia ({app}; started when a chat needs it)"
+        return False, "Ardia isn't running and its app wasn't found (start Ardia or set AGY_AT_HOME_BROWSER)"
     code, body = doctor._get(f"http://127.0.0.1:{config.CDP_PORT}/json/version", timeout=2)
     if code == 200:
         try:
@@ -452,7 +474,9 @@ def _collect_requirements() -> list[tuple[str, bool, str, bool, str]]:
         ("python", py_ok, f"python {py_ver}" if py_ok else f"python {py_ver} (need 3.10+)", True, py_hint),
         ("systemd", sd_ok, sd_msg, True, sd_hint),
         ("node", node_ok, node_msg, False, "install Node.js 18+ and npm"),
-        ("agent-browser", ab_ok, ab_msg, False, "npm install -g agent-browser"),
+        (("ardia", ab_ok, ab_msg, False, "in Ardia, turn on Settings > Plugins > Command Line")
+         if _ardia_driver() else
+         ("agent-browser", ab_ok, ab_msg, False, "npm install -g agent-browser")),
         ("uv", uv_ok, uv_msg, False, "curl -LsSf https://astral.sh/uv/install.sh | sh"),
         ("bubblewrap", bw_ok, bw_msg, False, "install bubblewrap via your package manager"),
         ("browser", br_ok, br_msg, False, "install Google Chrome or Chromium (or set AGY_AT_HOME_BROWSER)"),
@@ -2234,6 +2258,8 @@ def run_sign_in(ctx: SetupContext) -> None:
                 tell = [
                     "sign in to Google in the browser window that just opened (https://gemini.google.com).",
                     "Use a personal Google account (18+, US, Gemini Apps History on, English).",
+                    "Automating Gemini may break Google's terms and risks that account: a throwaway account "
+                    "added as a family member of a Google AI Pro plan is the safer choice.",
                 ]
                 if headless_display or _is_headless():
                     disp = headless_display or os.environ.get("AGY_AT_HOME_DISPLAY") or system.DISPLAY_NUM
@@ -2269,6 +2295,8 @@ def run_sign_in(ctx: SetupContext) -> None:
         if not email:
             print("\nSign in to Google in the bridge browser window (https://gemini.google.com).")
             print("Use a personal Google account (18+, US, Gemini Apps History on, English).")
+            warn_line("Automating Gemini may break Google's terms and risks that account. The safer choice is a "
+                      "throwaway account added as a family member of your Google AI Pro plan.")
             ctx.wait_enter("Press Enter once you have signed in... ")
             detected2 = bridge.detect_signed_in_account()
             if detected2 and detected2.lower() != (detected or "").lower():
@@ -2779,7 +2807,33 @@ def print_status(state: dict[str, Any]) -> None:
         print(f"  Model:      {answers['model']}")
 
 
+RISK_WARNING = (
+    "AGY at Home drives the Gemini web app with automation. That's a legal gray area and may go against "
+    "Google's terms, so Google could limit, suspend or ban the Google account you use here. Proceed with caution."
+)
+RISK_TIPS = (
+    "Don't want to risk your main account? Add a throwaway Google account as a family member of your "
+    "Google AI Pro plan (it shares the plan's Gemini limits) and sign in with that one here.",
+    "Use a different browser from your everyday one (see `agy-at-home browser list`), so the two "
+    "don't interfere with each other.",
+)
+
+
+def _print_risk_warning() -> None:
+    if _PLAIN_MODE:
+        print("WARNING: " + RISK_WARNING)
+        for tip in RISK_TIPS:
+            print("  - " + tip)
+        return
+    print(_bold(_yellow("⚠  Warning: use at your own risk")))
+    print(_yellow(RISK_WARNING))
+    for tip in RISK_TIPS:
+        print(f"  • {tip}")
+    print()
+
+
 def _print_overview() -> None:
+    _print_risk_warning()
     print(f"AGY at Home {VERSION} setup (about 5 minutes)")
     print("Setup installs what's missing, gives this machine a public HTTPS address and starts the server.")
     print("It asks for your sudo password when a step needs root. Press Enter to accept each default.")
@@ -2914,6 +2968,9 @@ def run_setup(
         done_indices = [i for i, s in enumerate(STEPS, 1) if s.name in state.get("done", [])]
         if agent_mode:
             print(f"AGY at Home {VERSION} setup (agent mode)")
+            if not done_indices:
+                print("Tell the user before going on:")
+                _print_risk_warning()
         elif done_indices:
             summary = _format_done_range(done_indices)
             print(f'Resuming setup ({summary}). Press Ctrl+C any time; run "agy-at-home setup" again to continue.')

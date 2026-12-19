@@ -258,8 +258,18 @@ def doctor(live: bool = False) -> int:
             r.line("ok", f"bridge {' '.join(bridge_cmd)}")
         else:
             r.line("fail", f"bridge is too old or unexpected (no --task/--window options): {' '.join(bridge_cmd)}")
-    ab = shutil.which(config.AGENT_BROWSER[0])
-    if ab:
+    from agy_at_home import bridge as _bridge
+    ardia = _bridge.using_ardia()
+    ab = None if ardia else shutil.which(config.AGENT_BROWSER[0])
+    if ardia:
+        cli = shutil.which(_bridge.ARDIA[0])
+        if cli:
+            r.line("ok", f"page driver: ardia browse ({cli}, AGY_AT_HOME_DRIVER=ardia)")
+        else:
+            r.line("fail", f"AGY_AT_HOME_DRIVER=ardia, but {_bridge.ARDIA[0]} isn't on PATH",
+                   "in Ardia, turn on Settings > Plugins > Command Line (it installs the ardia command)\n"
+                   "or switch back: agy-at-home browser reset")
+    elif ab:
         try:
             ver = subprocess.run([ab, "--version"], capture_output=True, text=True, timeout=30).stdout.strip()
         except (OSError, subprocess.SubprocessError):
@@ -277,47 +287,70 @@ def doctor(live: bool = False) -> int:
         else "Google account: the browser's default (set AGY_AT_HOME_ACCOUNT if the profile has several)",
     )
 
-    r.section("Browser (a Chromium-based browser the bridge controls over CDP)")
-    code, body = _get(f"http://127.0.0.1:{config.CDP_PORT}/json/version", timeout=2)
-    if code == 200:
-        try:
-            name = json.loads(body).get("Browser", "a browser")
-        except ValueError:
-            name = "a browser"
-        r.line("ok", f"attached to a browser already listening on port {config.CDP_PORT} ({name})")
-    else:
-        browser = _browser_binary()
-        profile = _browser_profile()
-        if not browser:
-            configured = (os.environ.get("AGY_AT_HOME_BROWSER") or "").strip()
-            if configured:
-                r.line(
-                    "fail",
-                    f"configured browser {configured!r} (AGY_AT_HOME_BROWSER) was not found, and nothing listens on debugging port {config.CDP_PORT}",
-                    "fix or clear AGY_AT_HOME_BROWSER (e.g. `agy-at-home config set AGY_AT_HOME_BROWSER <name>`)\n"
-                    f"or install that browser. See {docs}#choosing-the-browser",
-                )
+    if ardia:
+        r.section("Browser (Ardia, driven by `ardia browse`)")
+        app = _bridge.ardia_app()
+        if _bridge._ardia_port_mode():
+            r.line("ok", f"ardia browse drives the browser on a debugging port ({' '.join(_bridge.ARDIA)})")
+        elif not _bridge._ardia_running():
+            if app:
+                r.line("ok", f"Ardia isn't running; the bridge starts {app} when a chat needs it")
             else:
-                r.line("fail", f"no Chrome or Chromium found, and nothing listens on debugging port {config.CDP_PORT}",
-                       "install Google Chrome or Chromium, or set AGY_AT_HOME_BROWSER to a Chromium-based browser\n"
-                       f"(Brave, Edge, Vivaldi). Firefox and Safari don't work. See {docs}#choosing-the-browser")
+                r.line("fail", "Ardia isn't running and its app wasn't found",
+                       "start Ardia, or set AGY_AT_HOME_BROWSER to its launcher (e.g. /usr/lib/ardia/ardia-launch)")
         else:
-            r.line("ok", f"not running yet; the bridge will start {browser} on port {config.CDP_PORT}")
-            if "/snap/" in browser or os.path.realpath(browser).endswith("/snap"):
-                r.line("warn", "this is the Snap build, which can't use a profile in a hidden folder like ~/.config",
-                       "set AGY_AT_HOME_BROWSER_PROFILE to a visible folder (e.g. ~/agy-at-home-browser) in "
-                       f"{config.CONFIG}, where the server finds and hides it, or install the .deb")
-            headless = "--headless" in os.environ.get("AGY_AT_HOME_BROWSER_ARGS", "")
-            if sys.platform.startswith("linux") and not headless and not (
-                os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY") or os.environ.get("AGY_AT_HOME_DISPLAY")
-            ):
-                r.line("fail", "no display for the browser (DISPLAY, WAYLAND_DISPLAY and AGY_AT_HOME_DISPLAY are unset)",
-                       f"on a server, run a virtual display and set AGY_AT_HOME_DISPLAY: {docs}#headless-server")
-            if profile.exists():
-                r.line("ok", f"profile {profile} exists (whether it's signed in is checked by: agy-at-home doctor --live)")
+            ok, msg = _bridge.ardia_up() if shutil.which(_bridge.ARDIA[0]) else (False, "")
+            if ok:
+                dd = _bridge.ardia_data_dir()
+                r.line("ok", "Ardia is running and the ardia command controls it"
+                       + (f" (control files in {dd})" if dd else ""))
             else:
-                r.line("warn", f"profile {profile} doesn't exist yet, so the browser isn't signed in to Google",
-                       f"sign in once: {docs}#sign-in-to-google")
+                r.line("fail", f"Ardia is running but the ardia command can't control it{': ' + msg if msg else ''}",
+                       "allow the ardia command when Ardia asks, and check Settings > Plugins > Command Line is on")
+        r.line("info", "sign in to Google in Ardia once: agy-at-home browser open "
+                       "(whether it's signed in is checked by: agy-at-home doctor --live)")
+    else:
+        r.section("Browser (a Chromium-based browser the bridge controls over CDP)")
+        code, body = _get(f"http://127.0.0.1:{config.CDP_PORT}/json/version", timeout=2)
+        if code == 200:
+            try:
+                name = json.loads(body).get("Browser", "a browser")
+            except ValueError:
+                name = "a browser"
+            r.line("ok", f"attached to a browser already listening on port {config.CDP_PORT} ({name})")
+        else:
+            browser = _browser_binary()
+            profile = _browser_profile()
+            if not browser:
+                configured = (os.environ.get("AGY_AT_HOME_BROWSER") or "").strip()
+                if configured:
+                    r.line(
+                        "fail",
+                        f"configured browser {configured!r} (AGY_AT_HOME_BROWSER) was not found, and nothing listens on debugging port {config.CDP_PORT}",
+                        "fix or clear AGY_AT_HOME_BROWSER (e.g. `agy-at-home config set AGY_AT_HOME_BROWSER <name>`)\n"
+                        f"or install that browser. See {docs}#choosing-the-browser",
+                    )
+                else:
+                    r.line("fail", f"no Chrome or Chromium found, and nothing listens on debugging port {config.CDP_PORT}",
+                           "install Google Chrome or Chromium, or set AGY_AT_HOME_BROWSER to a Chromium-based browser\n"
+                           f"(Brave, Edge, Vivaldi). Firefox and Safari don't work. See {docs}#choosing-the-browser")
+            else:
+                r.line("ok", f"not running yet; the bridge will start {browser} on port {config.CDP_PORT}")
+                if "/snap/" in browser or os.path.realpath(browser).endswith("/snap"):
+                    r.line("warn", "this is the Snap build, which can't use a profile in a hidden folder like ~/.config",
+                           "set AGY_AT_HOME_BROWSER_PROFILE to a visible folder (e.g. ~/agy-at-home-browser) in "
+                           f"{config.CONFIG}, where the server finds and hides it, or install the .deb")
+                headless = "--headless" in os.environ.get("AGY_AT_HOME_BROWSER_ARGS", "")
+                if sys.platform.startswith("linux") and not headless and not (
+                    os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY") or os.environ.get("AGY_AT_HOME_DISPLAY")
+                ):
+                    r.line("fail", "no display for the browser (DISPLAY, WAYLAND_DISPLAY and AGY_AT_HOME_DISPLAY are unset)",
+                           f"on a server, run a virtual display and set AGY_AT_HOME_DISPLAY: {docs}#headless-server")
+                if profile.exists():
+                    r.line("ok", f"profile {profile} exists (whether it's signed in is checked by: agy-at-home doctor --live)")
+                else:
+                    r.line("warn", f"profile {profile} doesn't exist yet, so the browser isn't signed in to Google",
+                           f"sign in once: {docs}#sign-in-to-google")
     r.line("info", "this check runs with your terminal's environment; the ACP client's may differ (PATH, DISPLAY)")
 
     r.section("ACP client")

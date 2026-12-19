@@ -682,7 +682,8 @@ class SetupTest(unittest.TestCase):
              mock.patch.object(bridge, "Browser", return_value=fake_br2):
             res = bridge.probe_account("", "AGY at Home")
         self.assertEqual(res["account"], "default@gmail.com")
-        fake_br2.run.assert_any_call("tab", "new", "https://gemini.google.com/app")
+        fake_br2.open_tab.assert_called_once_with("https://gemini.google.com/app")
+        fake_br2.close_tabs.assert_called_once_with()
 
     def test_server_rechecks_port_rewrites_cloudflare_and_enables_linger(self):
         server_dir = self.tmp / "server"
@@ -1150,6 +1151,19 @@ class SetupTest(unittest.TestCase):
         )
         for line in box.splitlines():
             self.assertLessEqual(len(line), 80, f"Line exceeds 80 cols ({len(line)}): {line}")
+
+
+class RiskWarningTest(unittest.TestCase):
+    def test_overview_and_agent_mode_warn_about_the_account(self) -> None:
+        from agy_at_home import setup as setup_mod
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            setup_mod._print_overview()
+        out = buf.getvalue()
+        self.assertIn("legal gray area", out)
+        self.assertIn("throwaway Google account as a family member", out)
+        self.assertIn("different browser", out)
+        self.assertLess(out.index("legal gray area"), out.index("setup (about 5 minutes)"))
 
 
 if __name__ == "__main__":

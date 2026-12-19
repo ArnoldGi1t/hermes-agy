@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 import re
+import shlex
 import signal
 import subprocess
 import urllib.request
@@ -140,6 +141,10 @@ def history_note(session: Session) -> str:
 def close_tab(session: Session) -> None:
     """Close the browser tab this turn opened (one-shot mode), so tabs don't pile up."""
     env = {k: v for k, v in os.environ.items() if k.lower() not in ("http_proxy", "https_proxy", "all_proxy")}
+    current = config.child_env()          # the settings as they are now, like the bridge run got them
+    if (current.get("AGY_AT_HOME_DRIVER") or "").strip().lower() == "ardia":
+        _close_ardia_tabs(session, current)
+        return
     m = re.search(r"/app/([0-9a-f]+)", session.chat or "")
     if m:
         try:
@@ -164,6 +169,23 @@ def close_tab(session: Session) -> None:
         config.debug(f"closed pinned tab of {bsess}")
     except (OSError, subprocess.SubprocessError) as e:
         config.debug(f"close tab via agent-browser: {e}")
+
+
+def _close_ardia_tabs(session: Session, env: dict[str, str]) -> None:
+    """Ardia: `ardia browse close` closes only the tabs this folder's session opened."""
+    from agy_at_home import bridge
+    bsess = _browser_session(Path(session.cwd))
+    cmd = [*shlex.split(env.get("AGY_AT_HOME_ARDIA") or "ardia"), "browse"]
+    if not any(a == "--port" or a.startswith("--port=") for a in cmd):
+        dd = bridge.ardia_data_dir(env)
+        if dd:
+            cmd += ["--data-dir", dd]
+    try:
+        subprocess.run([*cmd, "--session", bsess, "close"], capture_output=True, timeout=30, cwd="/tmp",
+                       env={k: v for k, v in env.items() if k.lower() not in ("http_proxy", "https_proxy", "all_proxy")})
+        config.debug(f"closed Ardia tabs of {bsess}")
+    except (OSError, subprocess.SubprocessError) as e:
+        config.debug(f"close tab via ardia: {e}")
 
 
 def evidence_paths(rec: dict) -> list[str]:

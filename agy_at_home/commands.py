@@ -236,6 +236,66 @@ def _same_browser(binary: str | None, running_exe: str | None) -> bool:
     return os.path.dirname(target) == folder or folder.encode() in head
 
 
+def _driver() -> str:
+    """The page driver in effect: "ardia" or "agent-browser"."""
+    value, _ = _effective_setting("AGY_AT_HOME_DRIVER", "agent-browser")
+    return "ardia" if value.strip().lower() == "ardia" else "agent-browser"
+
+
+def _ardia_info() -> dict[str, Any]:
+    from agy_at_home import bridge
+
+    cli = shutil.which(bridge.ARDIA[0])
+    app = bridge.ardia_app()
+    running = bridge._ardia_running()
+    control, msg = bridge.ardia_up() if (cli and running) else (False, "")
+    return {"cli": cli, "app": app, "running": running, "control": control, "message": msg,
+            "data_dir": bridge.ardia_data_dir()}
+
+
+def _ardia_status_line(info: dict[str, Any]) -> str:
+    if not info["cli"]:
+        return "ardia command not found (install Ardia, then turn on Settings > Plugins > Command Line)"
+    if not info["running"]:
+        return "not running; the next chat starts it" if info["app"] else "not running (start Ardia yourself)"
+    if info["control"]:
+        return "running, the ardia command controls it"
+    return f"running, but the ardia command can't control it ({info['message'] or 'no answer'})"
+
+
+def _use_ardia(target: str) -> int:
+    from agy_at_home import bridge
+
+    app = None
+    if target.lower() != "ardia":
+        resolved = shutil.which(os.path.expanduser(target))
+        if not resolved or not bridge.is_ardia_app(resolved):
+            print(f"agy-at-home browser use: {target!r} isn't Ardia's launcher", file=sys.stderr)
+            return 1
+        app = resolved
+    else:
+        app = bridge.ardia_app()
+    config.set_config_value("AGY_AT_HOME_DRIVER", "ardia")
+    if app:
+        config.set_config_value("AGY_AT_HOME_BROWSER", app)
+        print(f"Set AGY_AT_HOME_DRIVER=ardia and AGY_AT_HOME_BROWSER={app}")
+    else:
+        config.unset_config_value("AGY_AT_HOME_BROWSER")
+        print("Set AGY_AT_HOME_DRIVER=ardia (Ardia's app wasn't found, so start Ardia yourself before a chat)")
+    print("Chats now run in Ardia through its own `ardia browse` command (no debugging port), with Ardia's "
+          "windows and Google sign-in.")
+    if not shutil.which(bridge.ARDIA[0]):
+        print("The ardia command isn't on PATH yet: in Ardia, turn on Settings > Plugins > Command Line.")
+    print("Not signed in to Google in Ardia yet? Run `agy-at-home browser open` and sign in there.")
+    return 0
+
+
+def _leave_ardia() -> None:
+    if _driver() == "ardia":
+        config.unset_config_value("AGY_AT_HOME_DRIVER")
+        print("Cleared AGY_AT_HOME_DRIVER (pages are driven by agent-browser again).")
+
+
 def _chats_running() -> int:
     """How many bridge runs (ACP turns, `ask`) are in progress right now."""
     count = 0
@@ -327,7 +387,9 @@ def cmd_status(argv: list[str]) -> int:
     local_health = "ok" if health_code == 200 else "down"
 
     tunnel = _tunnel_info()
+    driver = _driver()
     browser = _browser_info()
+    ardia = _ardia_info() if driver == "ardia" else None
 
     answers = state.get("answers") or {}
     acct, acct_src = _effective_setting("AGY_AT_HOME_ACCOUNT", "")
@@ -362,6 +424,7 @@ def cmd_status(argv: list[str]) -> int:
             "running": browser["running"],
             "attached": browser["attached"],
             "running_exe": browser.get("running_exe"),
+            "driver": driver,
         },
         "account": acct or None,
         "model": model,
@@ -383,7 +446,12 @@ def cmd_status(argv: list[str]) -> int:
     if tunnel["type"] == "tailscale" and tunnel["funnel_present"] is not None:
         tunnel_detail += ", funnel " + ("ok" if tunnel["funnel_present"] else "missing")
 
-    if browser["running"]:
+    if ardia is not None:
+        data["browser"].update({"ardia_app": ardia["app"], "ardia_cli": ardia["cli"],
+                                "ardia_running": ardia["running"], "ardia_control": ardia["control"]})
+    if ardia is not None:
+        br_str = f"Ardia, driven by `ardia browse` — {_ardia_status_line(ardia)}"
+    elif browser["running"]:
         if browser["attached"]:
             br_str = f"attached on port {browser['cdp_port']} ({browser['cdp_browser']}) — running"
         else:
@@ -518,6 +586,14 @@ def cmd_browser(argv: list[str]) -> int:
         if rest:
             print("usage: agy-at-home browser show", file=sys.stderr)
             return 2
+        if _driver() == "ardia":
+            ai = _ardia_info()
+            print(f"Browser:  Ardia ({ai['app'] or 'app not found'}), driven by `ardia browse`")
+            print(f"Command:  {ai['cli'] or 'ardia not found on PATH'}")
+            if ai["data_dir"]:
+                print(f"Control:  {ai['data_dir']}")
+            print(f"Status:   {_ardia_status_line(ai)}")
+            return 0
         info = _browser_info()
         if info["attached"]:
             print(f"Browser:  {info['cdp_browser']} (attached on port {info['cdp_port']})")
@@ -541,10 +617,15 @@ def cmd_browser(argv: list[str]) -> int:
             print("usage: agy-at-home browser list", file=sys.stderr)
             return 2
         installed = bridge.installed_browsers()
-        active = bridge.browser_binary()
+        active = None if _driver() == "ardia" else bridge.browser_binary()
+        ardia_app = bridge.ardia_app()
+        if ardia_app:
+            in_use = _driver() == "ardia"
+            print(f"  {'*' if in_use else ' '} ardia  (Ardia at {ardia_app}, driven by `ardia browse`)"
+                  + ("  (in use)" if in_use else ""))
         active_real = os.path.realpath(active) if active else ""
         shown_reals: set[str] = set()
-        if not installed and not active:
+        if not installed and not active and not ardia_app:
             print("No Chromium-based browsers found on PATH.")
             return 0
         for path in installed:
@@ -566,12 +647,16 @@ def cmd_browser(argv: list[str]) -> int:
         if not target or "\n" in target or "\r" in target:
             print("agy-at-home browser use: invalid browser name or path", file=sys.stderr)
             return 2
-        resolved = shutil.which(os.path.expanduser(target))
+        found = shutil.which(os.path.expanduser(target))
+        if target.lower() == "ardia" or (found and bridge.is_ardia_app(found)):
+            return _use_ardia(target)
+        resolved = found
         if not resolved:
             print(f"agy-at-home browser use: {target!r} not found on PATH or as an executable", file=sys.stderr)
             return 1
         config.set_config_value("AGY_AT_HOME_BROWSER", target)
         print(f"Set AGY_AT_HOME_BROWSER={target} ({resolved})")
+        _leave_ardia()
         return _switch_running_browser(resolved, restart=not no_restart)
 
     if sub == "reset":
@@ -579,6 +664,7 @@ def cmd_browser(argv: list[str]) -> int:
             print("usage: agy-at-home browser reset [--no-restart]", file=sys.stderr)
             return 2
         config.unset_config_value("AGY_AT_HOME_BROWSER")
+        _leave_ardia()
         detected = bridge.browser_binary()
         if detected:
             print(f"Cleared AGY_AT_HOME_BROWSER (back to auto-detect: {detected}).")
@@ -597,6 +683,14 @@ def cmd_browser(argv: list[str]) -> int:
         except Exception as e:
             print(f"agy-at-home browser open: {e}", file=sys.stderr)
             return 1
+        if bridge.using_ardia():
+            try:
+                bridge.Browser(session="agyh-open").open_tab(url)
+            except Exception as e:
+                print(f"agy-at-home browser open: {e}", file=sys.stderr)
+                return 1
+            print(f"Opened {url} in Ardia.")
+            return 0
         cmd = [*config.AGENT_BROWSER, "--session", "agyh-open", "--cdp", str(_cdp_port()), "tab", "new", url]
         try:
             r = subprocess.run(cmd, capture_output=True, text=True, timeout=30, env=bridge._env())
@@ -609,6 +703,11 @@ def cmd_browser(argv: list[str]) -> int:
             return 1
         print(f"Opened {url} in a new tab.")
         return 0
+
+    if sub in ("stop", "restart") and _driver() == "ardia":
+        print(f"agy-at-home browser {sub}: Ardia is your own browser, so AGY at Home doesn't {sub} it. "
+              "Quit or reopen it from Ardia's menu; the next chat starts it if it isn't running.", file=sys.stderr)
+        return 1
 
     if sub == "stop":
         if rest:
@@ -660,7 +759,7 @@ def cmd_account(argv: list[str]) -> int:
             print(f"Configured: {configured} ({src})")
         else:
             print("Configured: (browser default)")
-        if _cdp_info()[0]:
+        if (bridge._ardia_running() if bridge.using_ardia() else _cdp_info()[0]):
             try:
                 detected = bridge.detect_signed_in_account()
             except Exception:

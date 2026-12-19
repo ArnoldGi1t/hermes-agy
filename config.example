@@ -40,6 +40,15 @@
 # You can also set this with: agy-at-home config set AGY_AT_HOME_BROWSER brave-browser
 #AGY_AT_HOME_BROWSER=/usr/bin/brave-browser
 
+# Page driver: agent-browser (default; any Chromium browser over CDP) or ardia (the Ardia browser,
+# driven by its own `ardia browse` command). `agy-at-home browser use ardia` sets this and
+# AGY_AT_HOME_BROWSER to Ardia's launcher.
+#AGY_AT_HOME_DRIVER=ardia
+
+# The ardia command, and the folder with ArdiaControl.json if it isn't found automatically.
+#AGY_AT_HOME_ARDIA=ardia
+#AGY_AT_HOME_ARDIA_DATA_DIR=~/.local/share/ardia-gpui/Chromium
+
 # Browser profile folder. Use a dedicated profile, signed in to Google once.
 #AGY_AT_HOME_BROWSER_PROFILE=~/.config/agy-at-home/browser-profile
 

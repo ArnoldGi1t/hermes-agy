@@ -263,6 +263,12 @@ class FakeBrowser:
                 lines.append(f'menuitem "{item}" [ref=e{idx}]')
         return "\n".join(lines)
 
+    def open_tab(self, url: str) -> None:
+        self.run("tab", "new", url)
+
+    def close_tabs(self) -> None:
+        self.run("tab", "close", check=False)
+
     def run(self, *args: str, check: bool = True, timeout: int = 60) -> str:
         self.commands.append(args)
         if args[:2] == ("tab", "close"):
