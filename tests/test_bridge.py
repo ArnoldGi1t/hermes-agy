@@ -221,6 +221,10 @@ class FakeBrowser:
         blocking_dialog: dict | None = None,
         reply: str = "",
         banners: list[str] | None = None,
+        new_ui: bool = False,
+        send_button: str | None = None,
+        send_click_error: bool = False,
+        paste_mode: str = "ok",
     ) -> None:
         self.account_label = account_label
         self.url = url
@@ -236,12 +240,21 @@ class FakeBrowser:
         self.blocking_dialog = blocking_dialog
         self.reply = reply
         self.banners = banners or []
+        self.new_ui = new_ui
+        self.send_button = send_button
+        self.send_click_error = send_click_error
+        self.paste_mode = paste_mode
+        self.task_active = False
         self.menu_open = False
         self.upgrade_modal_heading: str | None = None
         self.mention_open = False
+        self.box_ref = "e3"
         self.commands: list[tuple[str, ...]] = []
+        self.evals: list[str] = []
+        self.editor_text = ""
         self.tab_closed = 0
         self.sent_enter = False
+        self.sent_click = False
 
     def _snapshot(self) -> str:
         lines: list[str] = []
@@ -250,17 +263,32 @@ class FakeBrowser:
             lines.append('button "Upgrade" [ref=e90]')
             lines.append('button "Not now" [ref=e91]')
             return "\n".join(lines)
-        lines.append(f'button "Open mode picker, currently {self.mode}" [ref=e1]')
+        if self.new_ui:
+            lines.append(f'button "Selected model: {self.mode}" [ref=e1]')
+        else:
+            lines.append(f'button "Open mode picker, currently {self.mode}" [ref=e1]')
         if self.menu_open:
             for idx, label in enumerate(("Auto", "Everyday help", "Deeper analysis", "Code & complex work"), start=10):
                 prefix = "Selected " if label == self.mode else ""
                 lines.append(f'menuitemradio "{prefix}{label}" [ref=e{idx}]')
         if self.has_task and self.snapshots > self.task_after:
-            lines.append('button "Task" [ref=e2]')
-        lines.append('textbox "Enter a prompt for Gemini" [ref=e3]')
+            if self.new_ui:
+                lines.append('tab "Task" [ref=e2]')
+            else:
+                lines.append('button "Task" [ref=e2]')
+        if self.new_ui:
+            box_label = "Describe a task" if self.task_active else "Ask Gemini"
+        else:
+            box_label = "Enter a prompt for Gemini"
+        lines.append(f'textbox "{box_label}" [ref={self.box_ref}]')
         if self.mention_open:
+            role = "option" if self.new_ui else "menuitem"
             for idx, item in enumerate(self.menu_items, start=30):
-                lines.append(f'menuitem "{item}" [ref=e{idx}]')
+                lines.append(f'{role} "{item}" [ref=e{idx}]')
+        if self.send_button is not None:
+            lines.append(self.send_button)
+        elif self.new_ui:
+            lines.append('button "Send message" [ref=e50]')
         return "\n".join(lines)
 
     def open_tab(self, url: str) -> None:
@@ -277,7 +305,7 @@ class FakeBrowser:
         if args[:2] == ("tab", "new"):
             return ""
         if args[:2] == ("get", "url"):
-            return self.chat_url if self.sent_enter else self.url
+            return self.chat_url if (self.sent_enter or self.sent_click) else self.url
         if args[:2] == ("snapshot", "-i"):
             self.snapshots += 1
             return self._snapshot()
@@ -285,6 +313,14 @@ class FakeBrowser:
             return ""
         if args[:2] == ("click", "@e1"):
             self.menu_open = True
+            return ""
+        if args[:2] == ("click", "@e2"):
+            self.task_active = True
+            return ""
+        if args[:2] == ("click", "@e50"):
+            if self.send_click_error:
+                raise RuntimeError("agent-browser click @e50: element detached")
+            self.sent_click = True
             return ""
         if args[:2] == ("click", "@e91"):
             self.upgrade_modal_heading = None
@@ -320,7 +356,14 @@ class FakeBrowser:
         self.commands.append(("wait_fn", js))
         return None
 
+    @staticmethod
+    def _decode_js_arg(js: str, prefix: str) -> str:
+        start = js.index(prefix) + len(prefix)
+        val, _ = json.JSONDecoder().raw_decode(js, start)
+        return val
+
     def eval(self, js: str):
+        self.evals.append(js)
         if "accounts.google.com" in js and "sign in" in js:
             return getattr(self, "signed_out", False)
         if "Google Account" in js:
@@ -337,6 +380,29 @@ class FakeBrowser:
                 self.upgrade_modal_heading = None
                 return True
             return False
+        if "ClipboardEvent('paste'" in js:
+            if self.paste_mode == "ok":
+                self.editor_text += self._decode_js_arg(js, "dt.setData('text/plain',")
+                return True
+            if self.paste_mode == "partial_paste":
+                full = self._decode_js_arg(js, "dt.setData('text/plain',")
+                self.editor_text += full[: max(1, len(full) // 3)]
+                return True
+            return False
+        if "execCommand('insertText'" in js:
+            if self.paste_mode == "exec_ok":
+                self.editor_text += self._decode_js_arg(js, "execCommand('insertText',false,")
+                return True
+            if self.paste_mode == "partial_exec":
+                full = self._decode_js_arg(js, "execCommand('insertText',false,")
+                self.editor_text += full[: max(1, len(full) // 3)]
+                return True
+            return False
+        if "el.value ?? el.innerText" in js:
+            ss = self._decode_js_arg(js, "const ss=")
+            e = self._decode_js_arg(js, ",e=")
+            norm = re.sub(r"\s+", " ", self.editor_text)
+            return {"started": any(s and s in norm for s in ss), "ended": bool(e) and e in norm}
         return None
 
     def try_ref(self, pattern: str, tries: int = 2, delay: float = 0.5) -> str | None:
@@ -821,6 +887,261 @@ class BridgePlansAndErrorsTest(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 bridge.probe_account()
         self.assertEqual(fb_err.tab_closed, 1)
+
+    def test_newer_gemini_ui_selectors_in_start_chat_and_probe(self) -> None:
+        for expected in (".ql-editor", "Ask Gemini", "Enter a prompt for Gemini", "Describe a task", "Describe task"):
+            self.assertIn(expected, bridge._EDITOR_READY_JS)
+
+        fb = FakeBrowser(
+            new_ui=True,
+            allowed_modes={"Auto", "Deeper analysis"},
+            has_task=True,
+            menu_items=["AGY at Home"],
+        )
+        url, err = self._start(fb, task=True)
+        self.assertEqual(url, fb.chat_url)
+        self.assertIn("mode: Task", err)
+        self.assertEqual(fb.waits[0], bridge._EDITOR_READY_JS)
+        self.assertTrue(any('aria-label' in w and 'describe (a )?task' in w for w in fb.waits))
+        self.assertIn(("click", "@e2"), fb.commands)
+        self.assertIn(("click", "@e30"), fb.commands)
+        self.assertTrue(fb.sent_click)
+        self.assertFalse(fb.sent_enter)
+
+        fb_probe = FakeBrowser(
+            new_ui=True,
+            allowed_modes={"Auto", "Everyday help", "Deeper analysis", "Code & complex work"},
+            has_task=True,
+            menu_items=["AGY at Home"],
+        )
+        with mock.patch.object(bridge, "ensure_browser"), \
+                mock.patch.object(bridge, "Browser", return_value=fb_probe), \
+                mock.patch("time.sleep"):
+            info = bridge.probe_account(account="", connector="AGY at Home")
+        self.assertEqual(fb_probe.waits[0], bridge._EDITOR_READY_JS)
+        self.assertTrue(info["task_mode"])
+        self.assertTrue(info["connector"])
+        self.assertEqual(info["modes"], {"auto": True, "fast": True, "deep": True, "code": True})
+
+    def test_paste_js_success_single_paste_no_inserttext_clicks_send(self) -> None:
+        fb = FakeBrowser(new_ui=True, paste_mode="ok", allowed_modes={"Auto"})
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(bridge, "ensure_browser"), \
+                mock.patch("time.sleep"):
+            bridge.start_chat(fb, Path(tmp), "q1", "line one\nline two", 0, "auto", task=False, account="")
+        paste_evals = [js for js in fb.evals if "ClipboardEvent('paste'" in js]
+        exec_evals = [js for js in fb.evals if "execCommand('insertText'" in js]
+        check_evals = [js for js in fb.evals if "el.value ?? el.innerText" in js]
+        inserttext_cmds = [c for c in fb.commands if c[:2] == ("keyboard", "inserttext")]
+        self.assertEqual(len(paste_evals), 1)
+        self.assertEqual(len(exec_evals), 0)
+        self.assertEqual(len(check_evals), 1)
+        self.assertEqual(len(inserttext_cmds), 0)
+        self.assertIn("line one\nline two", fb.editor_text)
+        self.assertIn(("click", "@e50"), fb.commands)
+        self.assertTrue(fb.sent_click)
+        self.assertFalse(fb.sent_enter)
+
+    def test_paste_js_failure_uses_exec_command_preserving_newlines_no_double_insert(self) -> None:
+        fb = FakeBrowser(new_ui=True, paste_mode="exec_ok", allowed_modes={"Auto"})
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(bridge, "ensure_browser"), \
+                mock.patch("time.sleep"):
+            bridge.start_chat(fb, Path(tmp), "q1", "first\nsecond\nthird", 0, "auto", task=False, account="")
+        paste_evals = [js for js in fb.evals if "ClipboardEvent('paste'" in js]
+        exec_evals = [js for js in fb.evals if "execCommand('insertText'" in js]
+        inserttext_cmds = [c for c in fb.commands if c[:2] == ("keyboard", "inserttext")]
+        self.assertEqual(len(paste_evals), 1)
+        self.assertEqual(len(exec_evals), 1)
+        self.assertEqual(len(inserttext_cmds), 0)
+        self.assertEqual(fb.editor_text.count("=== Question q1 ==="), 1)
+        self.assertIn("first\nsecond\nthird", fb.editor_text)
+        self.assertTrue(fb.sent_click)
+
+    def test_paste_and_exec_both_fail_spills_and_uses_single_line_pointer_once(self) -> None:
+        fb = FakeBrowser(new_ui=True, paste_mode="fail_all", allowed_modes={"Auto"})
+        question = "Multi-line question\nwith line 2\nand line 3"
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(bridge, "ensure_browser"), \
+                mock.patch("time.sleep"):
+            root = Path(tmp)
+            bridge.start_chat(fb, root, "q7", question, 0, "auto", task=False, account="")
+            spilled = (root / ".agy-at-home" / "questions" / "q7.md").read_text()
+        self.assertEqual(spilled, question + "\n")
+        inserttext_cmds = [c for c in fb.commands if c[:2] == ("keyboard", "inserttext")]
+        self.assertEqual(len(inserttext_cmds), 1)
+        pointer = inserttext_cmds[0][2]
+        self.assertNotIn("\n", pointer)
+        self.assertIn("questions/q7.md", pointer)
+        self.assertIn("read_file", pointer)
+        self.assertIn("agy-at-home-inbox answer", pointer)
+        self.assertNotIn("with line 2", pointer)
+
+    def test_partial_paste_and_partial_exec_raise_instead_of_duplicating(self) -> None:
+        for mode in ("partial_paste", "partial_exec"):
+            with self.subTest(mode=mode):
+                fb = FakeBrowser(new_ui=True, paste_mode=mode, allowed_modes={"Auto"})
+                with tempfile.TemporaryDirectory() as tmp, \
+                        mock.patch.object(bridge, "ensure_browser"), \
+                        mock.patch("time.sleep"):
+                    with self.assertRaises(RuntimeError) as ctx:
+                        bridge.start_chat(fb, Path(tmp), "q1", "hello", 0, "auto", task=False, account="")
+                self.assertIn("truncated", str(ctx.exception).lower())
+                self.assertFalse(fb.sent_click)
+                self.assertFalse(fb.sent_enter)
+                inserttext_cmds = [c for c in fb.commands if c[:2] == ("keyboard", "inserttext")]
+                self.assertEqual(len(inserttext_cmds), 0)
+
+    def test_textarea_verification_uses_el_value_and_checks_actual_end(self) -> None:
+        check_js = bridge._check_editor_text_js(["=== Question q1 ==="], "leave the .agy-at-home folder alone.")
+        self.assertIn("el.value ?? el.innerText", check_js)
+        self.assertIn("TEXTAREA", check_js)
+
+        fb = FakeBrowser(new_ui=True, paste_mode="ok", allowed_modes={"Auto"})
+        orig_eval = fb.eval
+
+        def textarea_eval(js: str):
+            if "el.value ?? el.innerText" in js:
+                # Simulate a <textarea> whose value has === End of question === but is missing the footer.
+                fb.editor_text = "=== Question q1 ===\nhello\n=== End of question ==="
+            return orig_eval(js)
+
+        fb.eval = textarea_eval
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(bridge, "ensure_browser"), \
+                mock.patch("time.sleep"):
+            with self.assertRaises(RuntimeError) as ctx:
+                bridge.start_chat(fb, Path(tmp), "q1", "hello", 0, "auto", task=False, account="")
+        self.assertIn("truncated", str(ctx.exception).lower())
+
+    def test_large_and_emoji_prompts_spill_cleanly_under_arg_max(self) -> None:
+        # 1. >60KB ASCII prompt spills cleanly to questions/q2.md
+        fb_big = FakeBrowser(new_ui=True, paste_mode="ok", allowed_modes={"Auto"})
+        big_q = "A" * 65_000
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(bridge, "ensure_browser"), \
+                mock.patch("time.sleep"):
+            root = Path(tmp)
+            bridge.start_chat(fb_big, root, "q2", big_q, 0, "auto", task=False, account="")
+            self.assertEqual((root / ".agy-at-home" / "questions" / "q2.md").read_text(), big_q + "\n")
+        paste_js = next(js for js in fb_big.evals if "ClipboardEvent('paste'" in js)
+        self.assertLess(len(paste_js.encode("utf-8")), bridge._MAX_PASTE_JS_BYTES)
+        self.assertIn("questions/q2.md", fb_big.editor_text)
+        self.assertIn("How to reply (important):", fb_big.editor_text)
+
+        # 2. ~59KB raw UTF-8 emoji prompt: raw text < 60KB, but full paste_js > 60KB -> spills and stays small.
+        fb_emoji = FakeBrowser(new_ui=True, paste_mode="ok", allowed_modes={"Auto"})
+        emoji_q = "🚀" * 14_750   # 59,000 raw UTF-8 bytes; with prompt_text wrapper + JS > 60,000 bytes
+        self.assertEqual(len(emoji_q.encode("utf-8")), 59_000)
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(bridge, "ensure_browser"), \
+                mock.patch("time.sleep"):
+            root = Path(tmp)
+            bridge.start_chat(fb_emoji, root, "q3", emoji_q, 0, "auto", task=False, account="")
+            self.assertEqual((root / ".agy-at-home" / "questions" / "q3.md").read_text(), emoji_q + "\n")
+        paste_js_emoji = next(js for js in fb_emoji.evals if "ClipboardEvent('paste'" in js)
+        self.assertLess(len(paste_js_emoji.encode("utf-8")), 131_072)
+        self.assertIn("questions/q3.md", fb_emoji.editor_text)
+
+        # 3. ensure_ascii=False keeps emoji compact and escapes U+2028/U+2029 safely.
+        lit = bridge._js_string("hi 🚀\u2028line\u2029end")
+        self.assertIn("🚀", lit)
+        self.assertNotIn("\u2028", lit)
+        self.assertNotIn("\u2029", lit)
+        self.assertIn("\\u2028", lit)
+        self.assertIn("\\u2029", lit)
+
+    def test_connector_menu_retry_refetches_box_early_exits_and_works_in_probe(self) -> None:
+        # 1. Early-exit on repeated non-empty seen_items (only 2 snapshots instead of 6)
+        fb_dup = FakeBrowser(new_ui=True, menu_items=["Google Drive", "YouTube"])
+        fb_dup.mention_open = True
+        with mock.patch("time.sleep"):
+            ref, seen = bridge._find_connector_item(fb_dup, "AGY at Home", tries=6, delay=0.5)
+        self.assertIsNone(ref)
+        self.assertEqual(seen, ["Google Drive", "YouTube"])
+        self.assertEqual(fb_dup.snapshots, 2)
+
+        # 2. Retry re-fetches box ref when first @ attempt shows no items, and uses updated ref
+        fb_retry = FakeBrowser(new_ui=True, menu_items=["AGY at Home"], allowed_modes={"Auto"})
+        type_calls = [0]
+        orig_run = fb_retry.run
+
+        def flaky_run(*args: str, check: bool = True, timeout: int = 60) -> str:
+            if args[0] == "type" and len(args) >= 3 and args[2].startswith("@"):
+                type_calls[0] += 1
+                fb_retry.commands.append(args)
+                if type_calls[0] == 1:
+                    fb_retry.mention_open = False
+                    fb_retry.box_ref = "e99"   # DOM re-rendered with a new textbox ref
+                    return ""
+                fb_retry.mention_open = True
+                return ""
+            return orig_run(*args, check=check, timeout=timeout)
+
+        fb_retry.run = flaky_run
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(bridge, "ensure_browser"), \
+                mock.patch("time.sleep"):
+            url = bridge.start_chat(fb_retry, Path(tmp), "q1", "hello", 0, "auto", task=False, account="")
+        self.assertEqual(url, fb_retry.chat_url)
+        self.assertIn(("type", "@e3", "@AGY"), fb_retry.commands)
+        self.assertIn(("type", "@e99", "@AGY"), fb_retry.commands)
+        self.assertIn(("wait", "2000"), fb_retry.commands)
+
+        # 3. Retry also works inside probe_account()
+        fb_probe = FakeBrowser(new_ui=True, menu_items=["AGY at Home"], allowed_modes={"Auto"})
+        probe_types = [0]
+        orig_probe_run = fb_probe.run
+
+        def flaky_probe_run(*args: str, check: bool = True, timeout: int = 60) -> str:
+            if args[0] == "type" and len(args) >= 3 and args[2].startswith("@"):
+                probe_types[0] += 1
+                fb_probe.commands.append(args)
+                if probe_types[0] == 1:
+                    fb_probe.mention_open = False
+                    fb_probe.box_ref = "e77"
+                    return ""
+                fb_probe.mention_open = True
+                return ""
+            return orig_probe_run(*args, check=check, timeout=timeout)
+
+        fb_probe.run = flaky_probe_run
+        with mock.patch.object(bridge, "ensure_browser"), \
+                mock.patch.object(bridge, "Browser", return_value=fb_probe), \
+                mock.patch("time.sleep"):
+            info = bridge.probe_account(account="", connector="AGY at Home")
+        self.assertTrue(info["connector"])
+        self.assertIn(("type", "@e77", "@AGY"), fb_probe.commands)
+
+    def test_send_button_skips_disabled_and_falls_back_to_enter_on_error(self) -> None:
+        # 1. Disabled Send message button is skipped -> falls back to Enter
+        fb_disabled = FakeBrowser(
+            new_ui=True,
+            send_button='button "Send message" [disabled] [ref=e50]',
+            allowed_modes={"Auto"},
+        )
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(bridge, "ensure_browser"), \
+                mock.patch("time.sleep"):
+            bridge.start_chat(fb_disabled, Path(tmp), "q1", "hello", 0, "auto", task=False, account="")
+        self.assertNotIn(("click", "@e50"), fb_disabled.commands)
+        self.assertTrue(fb_disabled.sent_enter)
+        self.assertFalse(fb_disabled.sent_click)
+
+        # 2. Clicking enabled Send message raises RuntimeError -> falls back to Enter
+        fb_err = FakeBrowser(
+            new_ui=True,
+            send_button='button "Send message" [ref=e50]',
+            send_click_error=True,
+            allowed_modes={"Auto"},
+        )
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(bridge, "ensure_browser"), \
+                mock.patch("time.sleep"):
+            bridge.start_chat(fb_err, Path(tmp), "q1", "hello", 0, "auto", task=False, account="")
+        self.assertIn(("click", "@e50"), fb_err.commands)
+        self.assertTrue(fb_err.sent_enter)
+        self.assertFalse(fb_err.sent_click)
 
 
 if __name__ == "__main__":
