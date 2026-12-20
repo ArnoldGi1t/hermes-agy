@@ -817,7 +817,7 @@ def check_mcp_server() -> None:
 
 
 def _read_picker_mode(snap: str) -> str:
-    m = re.search(r'button "Open mode picker, currently ([^"]+)"', snap)
+    m = re.search(r'button "(?:Open mode picker, currently |Selected model: )([^"]+)"', snap)
     return m.group(1).strip() if m else ""
 
 
@@ -871,13 +871,13 @@ def _dismiss_upgrade_modal(br: Browser, not_now_ref: str | None = None) -> None:
 
 def _select_mode(br: Browser, want: str, alias: str | None = None) -> tuple[bool, str, bool]:
     """Select `want` in the mode picker. Returns (matched, final_mode, asked_upgrade)."""
-    br.ref(r'button "Open mode picker')
+    br.ref(r'button "(?:Open mode picker|Selected model:)')
     snap = br.run("snapshot", "-i")
     current = _read_picker_mode(snap)
     if _mode_matches(current, want, alias):
         return True, current, False
 
-    br.run("click", br.ref(r'button "Open mode picker'))
+    br.run("click", br.ref(r'button "(?:Open mode picker|Selected model:)'))
     br.run("wait", "600")
     # The picker button shows the model's name once a mode is picked on paid accounts ("Gemini Neon"),
     # and the menu item carries it after the mode label ("Deeper analysis 4 Neon"): accept either.
@@ -1017,18 +1017,204 @@ def detect_signed_in_account(session: str = "agyh-setup") -> str | None:
     return None
 
 
-def _find_connector_item(br: Browser, connector: str, tries: int = 4, delay: float = 0.5) -> tuple[str | None, list[str]]:
-    pat = re.compile(rf'menuitem "{re.escape(connector)}"[^\n]*?\bref=(e\d+)', re.I)   # Gemini may change the case
+_EDITOR_READY_SELECTOR = (
+    '.ql-editor,'
+    '[role="textbox"][aria-label="Ask Gemini"],'
+    '[role="textbox"][aria-label="Enter a prompt for Gemini"],'
+    '[role="textbox"][aria-label="Describe a task"],'
+    '[role="textbox"][aria-label="Describe task"]'
+)
+_EDITOR_READY_JS = (
+    f'!!document.querySelector({json.dumps(_EDITOR_READY_SELECTOR)}) || '
+    'location.hostname === "accounts.google.com"'
+)
+_PROMPT_BOX_PATTERN = r'textbox "(?:Enter a prompt for Gemini|Ask Gemini|Describe (?:a )?task)"'
+_SEND_BUTTON_PATTERN = r'button "Send(?: message)?"(?!.*\[disabled\])'
+_MAX_PASTE_JS_BYTES = 60_000
+_RESOLVE_EDITOR_JS = (
+    "let el=document.activeElement;"
+    "if(!el||(!el.isContentEditable&&el.tagName!=='TEXTAREA')){"
+    f"el=document.querySelector({json.dumps(_EDITOR_READY_SELECTOR)})||"
+    "document.querySelector('[contenteditable=\"true\"],textarea');"
+    "if(!el)return false;"
+    "el.focus();"
+    "if(el.isContentEditable){"
+    "const r=document.createRange();r.selectNodeContents(el);r.collapse(false);"
+    "const s=window.getSelection();if(s){s.removeAllRanges();s.addRange(r);}"
+    "}else if(typeof el.selectionStart==='number'){"
+    "el.selectionStart=el.selectionEnd=(el.value||'').length;"
+    "}"
+    "}"
+)
+
+
+def _js_string(text: str) -> str:
+    """Serialize a Python string as a JS string literal (UTF-8 safe, no raw U+2028/U+2029)."""
+    return json.dumps(text, ensure_ascii=False).replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
+
+
+def _paste_js(text: str) -> str:
+    return (
+        "(()=>{"
+        + _RESOLVE_EDITOR_JS
+        + f"const dt=new DataTransfer();dt.setData('text/plain',{_js_string(text)});"
+        + "el.dispatchEvent(new ClipboardEvent('paste',{clipboardData:dt,bubbles:true,cancelable:true}));"
+        + "return true;})()"
+    )
+
+
+def _exec_insert_js(text: str) -> str:
+    return (
+        "(()=>{"
+        + _RESOLVE_EDITOR_JS
+        + f"return !!document.execCommand('insertText',false,{_js_string(text)});"
+        + "})()"
+    )
+
+
+def _prompt_markers(text: str, qid: str) -> tuple[list[str], str]:
+    lines = [" ".join(line.split()) for line in text.splitlines() if line.strip()]
+    starts: list[str] = []
+    if lines:
+        starts.append(lines[0][:40])
+    q_header = f"=== Question {qid} ==="
+    if q_header in text and q_header not in starts:
+        starts.append(q_header)
+    end = lines[-1][-40:] if lines else ""
+    return starts, end
+
+
+def _check_editor_text_js(start_markers: list[str], end_marker: str) -> str:
+    starts_js = "[" + ",".join(_js_string(m) for m in start_markers) + "]"
+    return (
+        "(()=>{"
+        "let el=document.activeElement;"
+        "if(!el||(!el.isContentEditable&&el.tagName!=='TEXTAREA')){"
+        f"el=document.querySelector({json.dumps(_EDITOR_READY_SELECTOR)})||"
+        "document.querySelector('[contenteditable=\"true\"],textarea');"
+        "}"
+        "if(!el)return {started:false,ended:false};"
+        "const txt=String(el.value ?? el.innerText ?? '').replace(/\\s+/g,' ');"
+        f"const ss={starts_js},e={_js_string(end_marker)};"
+        "return {started:ss.some(s=>s&&txt.includes(s)),ended:!!e&&txt.includes(e)};})()"
+    )
+
+
+def _check_prompt_landed(br: Browser, text: str, qid: str) -> tuple[bool, bool]:
+    start_markers, end_marker = _prompt_markers(text, qid)
+    res = br.eval(_check_editor_text_js(start_markers, end_marker))
+    if isinstance(res, dict):
+        return bool(res.get("started")), bool(res.get("ended"))
+    return False, False
+
+
+def _insert_prompt(br: Browser, project: Path, qid: str, question: str, window: int) -> None:
+    """Insert the prompt into Gemini's editor without premature Enter or double insertion."""
+    mp = model_project_path(project).rstrip("/")
+    mp_arg = mp or "/"
+    q_path = f"{mp}/{STATE_FOLDER}/questions/{qid}.md"
+
+    text = prompt_text(project, qid, question, window)
+    paste_js = _paste_js(text)
+    spilled = False
+    if len(paste_js.encode("utf-8")) > _MAX_PASTE_JS_BYTES:
+        write_in(project, f"{STATE_FOLDER}/questions/{qid}.md", question + "\n")
+        spilled = True
+        short_q = (
+            f"The full question is saved at {q_path} "
+            f"(too long to paste directly). Read it completely with read_file before answering."
+        )
+        text = prompt_text(project, qid, short_q, window)
+        paste_js = _paste_js(text)
+
+    # Gemini's newer contenteditable editor treats raw newlines in `keyboard inserttext` as Enter,
+    # submitting the prompt cut off at the first line. Dispatch a plain-text paste event instead.
+    pasted = br.eval(paste_js) is True
+    if pasted:
+        br.run("wait", "400")
+        started, ended = _check_prompt_landed(br, text, qid)
+        if started and ended:
+            return
+        if started or ended:
+            raise RuntimeError("Prompt paste appeared truncated in the Gemini editor; aborting send to avoid a partial or duplicate prompt.")
+
+    # Nothing landed from paste; try one newline-preserving execCommand('insertText') fallback.
+    exec_js = _exec_insert_js(text)
+    if len(exec_js.encode("utf-8")) <= _MAX_PASTE_JS_BYTES:
+        inserted = br.eval(exec_js) is True
+        if inserted:
+            br.run("wait", "300")
+        started, ended = _check_prompt_landed(br, text, qid)
+        if started and ended:
+            return
+        if started or ended:
+            raise RuntimeError("Prompt insertion appeared truncated in the Gemini editor; aborting send to avoid a partial or duplicate prompt.")
+
+    # Last resort: spill the full question to disk and insert a short single-line pointer once.
+    if not spilled:
+        write_in(project, f"{STATE_FOLDER}/questions/{qid}.md", question + "\n")
+    single_line = (
+        f" Read {q_path} completely with read_file to see Question {qid} about {mp_arg}, "
+        f"use {CONNECTOR}'s tools to investigate, and hand in your complete Markdown answer with "
+        f"`agy-at-home-inbox answer {mp_arg} {qid}`."
+    )
+    if window <= 0:
+        single_line += f" After handing in, reply with one short line and stop; leave {STATE_FOLDER} alone."
+    else:
+        single_line += f" Keep waiting with `agy-at-home-inbox wait {mp_arg}` for about {window} minutes until SESSION_OVER; leave {STATE_FOLDER} alone."
+    single_line = " " + " ".join(single_line.split())
+    br.run("keyboard", "inserttext", single_line)
+    br.run("wait", "300")
+
+
+def _find_connector_item(br: Browser, connector: str, tries: int = 6, delay: float = 0.5) -> tuple[str | None, list[str]]:
+    pat = re.compile(rf'(?:menuitem|option) "{re.escape(connector)}"[^\n]*?\bref=(e\d+)', re.I)   # Gemini may change the case
     items: list[str] = []
+    prev_items: list[str] | None = None
     for i in range(tries):
         snap = br.run("snapshot", "-i")
         m = pat.search(snap)
         if m:
             return "@" + m.group(1), items
-        items = list(dict.fromkeys(re.findall(r'menuitem "([^"]+)"', snap)))
+        items = list(dict.fromkeys(re.findall(r'(?:menuitem|option) "([^"]+)"', snap)))
+        if items and items == prev_items:
+            break
+        prev_items = items
         if i + 1 < tries:
             time.sleep(delay)
     return None, items
+
+
+def _open_connector_menu(
+    br: Browser,
+    box: str,
+    connector: str,
+    *,
+    required: bool = True,
+    tries: int = 6,
+    delay: float = 0.5,
+) -> tuple[str | None, list[str], str]:
+    """Type @<connector> into the prompt box and poll the mention menu, retrying once if empty."""
+    connector_typed = "@" + (connector.split()[0] if connector.split() else connector)
+    br.run("click", box)
+    br.run("press", "Control+a")
+    br.run("press", "Backspace")
+    br.run("type", box, connector_typed)
+    br.run("wait", "1500")
+    conn_ref, seen_items = _find_connector_item(br, connector, tries=tries, delay=delay)
+    if not conn_ref and not seen_items:
+        # On a fresh tab, the first @ typing can happen before the mention menu finishes initializing; retry once.
+        if required:
+            box = br.ref(_PROMPT_BOX_PATTERN)
+        else:
+            box = br.try_ref(_PROMPT_BOX_PATTERN, tries=3, delay=0.5) or box
+        br.run("click", box)
+        br.run("press", "Control+a")
+        br.run("press", "Backspace")
+        br.run("type", box, connector_typed)
+        br.run("wait", "2000")
+        conn_ref, seen_items = _find_connector_item(br, connector, tries=6, delay=0.8)
+    return conn_ref, seen_items, box
 
 
 def _env_seconds(name: str, default: int) -> int:
@@ -1119,7 +1305,7 @@ def find_task_toggle(br: Browser, account: str = "", wait_s: int | None = None) 
     if wait_s is None:
         wait_s = TASK_TOGGLE_KNOWN_ABSENT_WAIT if known is False else TASK_TOGGLE_WAIT
     tries = max(1, int(wait_s))         # one look a second
-    ref = br.try_ref(r'button "Task"', tries=tries, delay=1.0)
+    ref = br.try_ref(r'(?:button|tab) "Task"', tries=tries, delay=1.0)
     if ref:
         if known is not True:
             _remember_task_mode(account, True)
@@ -1195,7 +1381,7 @@ def start_chat(br: Browser, project: Path, qid: str, question: str, window: int,
     ensure_browser()
     br.close_tabs()                                # the previous session's tab, if any
     br.open_tab(chat_url(account))
-    br.wait_fn('!!document.querySelector(".ql-editor") || location.hostname === "accounts.google.com"', 30000)
+    br.wait_fn(_EDITOR_READY_JS, 30000)
     wait_page_loaded(br)
     shown_email = check_account(br, account)
     if account:
@@ -1225,8 +1411,12 @@ def start_chat(br: Browser, project: Path, qid: str, question: str, window: int,
         if task_btn:
             br.run("click", task_btn)
             # The editor cycles the placeholder ("Describe task" / "Try @ for more"), so prefer the toggle state
-            br.wait_fn('[...document.querySelectorAll("button[aria-pressed=true]")].some(b => b.innerText.trim() === "Task") || '
-                       '/describe (a )?task/i.test(document.querySelector(".ql-editor")?.dataset.placeholder || "")', 15000)
+            br.wait_fn(
+                '[...document.querySelectorAll("button[aria-pressed=true],[role=tab][aria-selected=true]")].some(b => b.innerText.trim() === "Task") || '
+                '/describe (a )?task/i.test(document.querySelector(".ql-editor")?.dataset.placeholder || "") || '
+                '[...document.querySelectorAll("[role=\\"textbox\\"]")].some(el => /describe (a )?task/i.test(el.getAttribute("aria-label") || ""))',
+                15000,
+            )
             log("mode: Task")
         elif _task_mode_known(shown_email or account):
             log(f"the Task switch didn't load within {TASK_TOGGLE_WAIT}s (slow connection?); using Chat for this chat")
@@ -1238,14 +1428,8 @@ def start_chat(br: Browser, project: Path, qid: str, question: str, window: int,
         body = " ".join((dlg.get("text") or "").split())[:300]
         detail = f"{heading}: {body}" if heading and not body.startswith(heading) else (body or heading or "unknown dialog")
         raise RuntimeError(f"A dialog is covering the Gemini page: {detail}")
-    box = br.ref(r'textbox "Enter a prompt for Gemini"')
-    br.run("click", box)
-    br.run("press", "Control+a")
-    br.run("press", "Backspace")
-    connector_typed = "@" + (connector.split()[0] if connector.split() else connector)
-    br.run("type", box, connector_typed)
-    br.run("wait", "1500")
-    conn_ref, seen_items = _find_connector_item(br, connector)
+    box = br.ref(_PROMPT_BOX_PATTERN)
+    conn_ref, seen_items, box = _open_connector_menu(br, box, connector, required=True)
     if not conn_ref:
         msg = (
             f'No connector named "{connector}" in this account\'s Gemini. '
@@ -1257,8 +1441,15 @@ def start_chat(br: Browser, project: Path, qid: str, question: str, window: int,
             msg += " No menu items appeared."
         raise ConnectorError(msg)
     br.run("click", conn_ref)
-    br.run("keyboard", "inserttext", prompt_text(project, qid, question, window))
-    br.run("press", "Enter")
+    _insert_prompt(br, project, qid, question, window)
+    send_btn = br.try_ref(_SEND_BUTTON_PATTERN, tries=2, delay=0.3)
+    if send_btn:
+        try:
+            br.run("click", send_btn)
+        except RuntimeError:
+            br.run("press", "Enter")
+    else:
+        br.run("press", "Enter")
     # Sent once the model starts generating; the chat's own URL can take a while to appear.
     br.wait_fn('!!document.querySelector("button[aria-label*=\\"Stop\\"]") || '
                '/\\/app\\/[0-9a-f]+/.test(location.pathname)', 60000)
@@ -1277,7 +1468,7 @@ def probe_account(account: str | None = None, connector: str | None = None) -> d
     with _front_tab(br):
         br.open_tab(chat_url(account))
         try:
-            br.wait_fn('!!document.querySelector(".ql-editor") || location.hostname === "accounts.google.com"', 30000)
+            br.wait_fn(_EDITOR_READY_JS, 30000)
             wait_page_loaded(br)
             shown_account = check_account(br, account)
             url = br.run("get", "url", check=False)
@@ -1285,7 +1476,7 @@ def probe_account(account: str | None = None, connector: str | None = None) -> d
             url_prefix = m_prefix.group(1) if m_prefix else "https://gemini.google.com"
 
             modes: dict[str, bool] = {"auto": True, "fast": False, "deep": False, "code": False}
-            if br.try_ref(r'button "Open mode picker', tries=10, delay=1.0):
+            if br.try_ref(r'button "(?:Open mode picker|Selected model:)', tries=10, delay=1.0):
                 initial = _read_picker_mode(br.run("snapshot", "-i"))
                 labels: dict[str, str] = {}
                 for key in ("fast", "deep", "code"):
@@ -1302,15 +1493,9 @@ def probe_account(account: str | None = None, connector: str | None = None) -> d
             task_mode = bool(find_task_toggle(br, shown_account or account, wait_s=TASK_TOGGLE_WAIT))
 
             has_connector = False
-            box = br.try_ref(r'textbox "Enter a prompt for Gemini"', tries=3, delay=0.5)
+            box = br.try_ref(_PROMPT_BOX_PATTERN, tries=3, delay=0.5)
             if box:
-                connector_typed = "@" + (connector.split()[0] if connector.split() else connector)
-                br.run("click", box)
-                br.run("press", "Control+a")
-                br.run("press", "Backspace")
-                br.run("type", box, connector_typed)
-                br.run("wait", "1500")
-                conn_ref, _ = _find_connector_item(br, connector, tries=3, delay=0.5)
+                conn_ref, _, box = _open_connector_menu(br, box, connector, required=False, tries=3, delay=0.5)
                 has_connector = bool(conn_ref)
                 br.run("press", "Escape", check=False)
                 br.run("click", box, check=False)

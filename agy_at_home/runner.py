@@ -5,6 +5,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import signal
 import subprocess
 import urllib.request
@@ -46,6 +47,43 @@ def valid_sid(sid) -> bool:
     return isinstance(sid, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", sid) is not None
 
 
+def _is_wsl() -> bool:
+    """Return True when running inside Windows Subsystem for Linux."""
+    if os.name != "posix":
+        return False
+    if os.environ.get("WSL_DISTRO_NAME") or os.environ.get("WSL_INTEROP"):
+        return True
+    for path in ("/proc/sys/kernel/osrelease", "/proc/version"):
+        try:
+            if "microsoft" in Path(path).read_text(errors="ignore").lower():
+                return True
+        except OSError:
+            pass
+    return False
+
+
+def normalize_cwd(cwd: str | None) -> str | None:
+    """Translate Windows drive and WSL UNC paths to Linux paths when running under WSL."""
+    if not isinstance(cwd, str) or not cwd or os.name != "posix" or not _is_wsl():
+        return cwd
+    unc = re.match(r"^(?:\\\\|//)(?:wsl\.localhost|wsl\$)[\\/][^\\/]+(?:[\\/](.*))?$", cwd, re.I)
+    if unc:
+        rest = (unc.group(1) or "").replace("\\", "/").lstrip("/")
+        return f"/{rest}" if rest else "/"
+    drv = re.match(r"^([A-Za-z]):[\\/](.*)$", cwd)
+    if drv:
+        wslpath = shutil.which("wslpath")
+        if wslpath:
+            try:
+                res = subprocess.run([wslpath, "-u", cwd], capture_output=True, text=True, timeout=5)
+                if res.returncode == 0 and res.stdout.strip():
+                    return res.stdout.strip()
+            except (OSError, subprocess.SubprocessError):
+                pass
+        return f"/mnt/{drv.group(1).lower()}/{drv.group(2).replace(chr(92), '/')}"
+    return cwd
+
+
 class Session:
     """Persistent conversation state plus runtime handles for an active turn."""
 
@@ -66,7 +104,7 @@ class Session:
         if not valid_sid(id):
             raise ValueError(f"invalid session id: {id!r}")
         self.id = id
-        self.cwd = cwd or os.getcwd()
+        self.cwd = normalize_cwd(cwd) or os.getcwd()
         self.model = model or config.DEFAULT_MODEL
         self.started = started
         self.chat = chat
@@ -96,7 +134,7 @@ class Session:
             data = json.loads((config.SESS_DIR / f"{sid}.json").read_text())
         except (OSError, ValueError):
             data = {"cwd": cwd, "model": config.current_default_model(), "started": True}  # loaded => it ran before
-        resolved_cwd = cwd or data.get("cwd") or os.getcwd()
+        resolved_cwd = normalize_cwd(cwd) or normalize_cwd(data.get("cwd")) or os.getcwd()
         return cls(
             id=sid,
             cwd=resolved_cwd,
