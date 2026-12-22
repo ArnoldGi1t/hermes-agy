@@ -12,7 +12,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-from agy_at_home import VERSION, config, runner, system
+from agy_at_home import VERSION, config, runner, system, tailscale
 
 
 class Report:
@@ -134,7 +134,118 @@ def _check_tailscale_tunnel(r: Report, url: str) -> None:
         )
 
 
-def doctor(live: bool = False) -> int:
+def _check_hermes(r: Report, port: int, configured_url: str, inbox: str | None) -> None:
+    r.section("Hermes Agent (Tailscale Funnel + MCP bridge)")
+    ts_status = tailscale.check_tailscale_funnel(port=port, configured_public_url=configured_url)
+
+    if not ts_status.installed:
+        r.line("fail", "Tailscale is not installed (required for Hermes Agent)", "\n".join(ts_status.remediation))
+    elif not ts_status.daemon_running:
+        r.line("fail", "tailscaled is not running (required for Hermes Agent)", "\n".join(ts_status.remediation))
+    elif ts_status.backend_state != "Running":
+        r.line(
+            "fail",
+            f"Tailscale is not authenticated/running (BackendState={ts_status.backend_state or 'unknown'})",
+            "\n".join(ts_status.remediation),
+        )
+    else:
+        r.line("ok", f"Tailscale is Running ({ts_status.dns_name or 'no MagicDNS'})")
+
+    if ts_status.backend_state == "Running":
+        if ts_status.funnel_target_match:
+            ports_str = ", ".join(str(p) for p in ts_status.funnel_https_ports) or "443"
+            r.line(
+                "ok",
+                f"Tailscale Funnel routes HTTPS ({ports_str}) -> 127.0.0.1:{port} ({ts_status.public_url})",
+            )
+        else:
+            r.line(
+                "fail",
+                f"Tailscale Funnel is not routing HTTPS traffic to 127.0.0.1:{port}",
+                "\n".join(ts_status.remediation),
+            )
+        if ts_status.public_url_matches:
+            r.line("ok", f"server.env PUBLIC_URL matches Tailscale Funnel URL ({ts_status.configured_public_url})")
+        else:
+            r.line(
+                "fail",
+                f"server.env PUBLIC_URL ({ts_status.configured_public_url or 'unset'}) does not match Tailscale Funnel URL ({ts_status.public_url})",
+                f"Set PUBLIC_URL={ts_status.public_url} in ~/.config/agy-at-home/server.env and run: agy-at-home server restart",
+            )
+
+    if inbox and os.access(inbox, os.X_OK):
+        r.line("ok", f"agy-at-home-inbox is executable ({inbox})")
+    else:
+        r.line(
+            "fail",
+            "agy-at-home-inbox is missing or not executable on the server PATH",
+            "Run ./install.sh and verify PATH in ~/.config/agy-at-home/server.env",
+        )
+
+    # Probe `agy-at-home hermes-mcp` with initialize + tools/list.
+    me = _self_path()
+    if os.path.basename(me) == "agy-at-home" and os.access(me, os.X_OK):
+        probe_cmd = [me, "hermes-mcp"]
+    else:
+        probe_cmd = [
+            sys.executable,
+            "-c",
+            "import sys; from agy_at_home.cli import main; sys.exit(main(['hermes-mcp']))",
+        ]
+    try:
+        probe_input = (
+            json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}})
+            + "\n"
+            + json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
+            + "\n"
+        )
+        res = subprocess.run(
+            probe_cmd,
+            input=probe_input,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        lines = [ln for ln in (res.stdout or "").splitlines() if ln.strip()]
+        parsed = [json.loads(ln) for ln in lines]
+        init_ok = any(m.get("id") == 1 and "result" in m for m in parsed)
+        tools_msg = next((m for m in parsed if m.get("id") == 2 and "result" in m), None)
+        tools = ((tools_msg or {}).get("result") or {}).get("tools") or []
+        tool_names = [t.get("name") for t in tools if isinstance(t, dict)]
+        if res.returncode == 0 and init_ok and "web_ai_ask" in tool_names:
+            r.line("ok", f"agy-at-home hermes-mcp responds cleanly ({len(tool_names)} tools: {', '.join(tool_names)})")
+        else:
+            r.line(
+                "fail",
+                f"agy-at-home hermes-mcp probe failed (exit {res.returncode})",
+                "Test manually: printf '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}\\n' | agy-at-home hermes-mcp",
+            )
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        r.line("fail", f"agy-at-home hermes-mcp probe error: {exc}")
+
+    hermes_cfg = Path.home() / ".hermes" / "config.yaml"
+    if hermes_cfg.exists():
+        try:
+            cfg_text = hermes_cfg.read_text(errors="replace")
+        except OSError:
+            cfg_text = ""
+        if "hermes-mcp" in cfg_text or "agy_at_home" in cfg_text:
+            r.line("ok", f"Hermes config detected at {hermes_cfg} (mentions agy_at_home / hermes-mcp)")
+        else:
+            r.line(
+                "info",
+                f"Hermes config exists at {hermes_cfg} but does not mention agy_at_home yet",
+                "Run `agy-at-home config hermes` and paste the block into ~/.hermes/config.yaml",
+            )
+    else:
+        r.line(
+            "info",
+            f"No Hermes config found at {hermes_cfg} (informational)",
+            "Run `agy-at-home config hermes` to print the ~/.hermes/config.yaml snippet",
+        )
+
+
+def doctor(live: bool = False, hermes: bool = False) -> int:
     r = Report()
     docs = config.DOCS
     print(f"agy-at-home {VERSION} setup check   (guide: {docs})")
@@ -382,6 +493,9 @@ def doctor(live: bool = False) -> int:
             r.line("info", "Zed is installed; to use agy-at-home there: agy-at-home config zed")
     if not found and not t3.exists():
         r.line("info", "register agy-at-home with your ACP client: agy-at-home config")
+
+    if hermes:
+        _check_hermes(r, port_num, url, inbox)
 
     if live:
         r.section("Live test (opens the Gemini web app, asks for one word, closes the tab)")

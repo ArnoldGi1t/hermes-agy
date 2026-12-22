@@ -1027,7 +1027,25 @@ def cmd_tunnel(argv: list[str]) -> int:
 # ---------------------------------------------------------------- config
 
 
-def print_config(client: str) -> int:
+def _hermes_yaml(remote: str | None = None) -> str:
+    if remote:
+        return (
+            "mcp_servers:\n"
+            "  agy_at_home:\n"
+            '    command: "ssh"\n'
+            f'    args: ["-o", "BatchMode=yes", {json.dumps(remote)}, "agy-at-home", "hermes-mcp"]\n'
+            "    timeout: 3600"
+        )
+    return (
+        "mcp_servers:\n"
+        "  agy_at_home:\n"
+        '    command: "agy-at-home"\n'
+        '    args: ["hermes-mcp"]\n'
+        "    timeout: 3600"
+    )
+
+
+def print_config(client: str, *, remote: str | None = None) -> int:
     cmd = _self_path()
     t3 = {
         "agy-at-home": {
@@ -1049,13 +1067,28 @@ def print_config(client: str) -> int:
         "t3": ('T3 Code: add under "providerInstances" in ~/.t3/userdata/settings.json, then restart T3 Code', t3),
         "zed": ('Zed: add under "agent_servers" in ~/.config/zed/settings.json', zed),
     }
-    if client not in (*blocks, "all"):
-        print(f"unknown client {client!r}; choose t3, zed or all", file=sys.stderr)
+    if client not in (*blocks, "hermes", "all"):
+        print(f"unknown client {client!r}; choose t3, zed, hermes or all", file=sys.stderr)
+        return 2
+    if remote and client != "hermes":
+        print("agy-at-home config: --remote is only valid with `config hermes`", file=sys.stderr)
         return 2
     for name, (title, obj) in blocks.items():
         if client in (name, "all"):
             body = json.dumps(obj, indent=2)
             print(f"{title}:\n\n{body[2:-2]}\n")
+    if client in ("hermes", "all"):
+        if remote:
+            print("Hermes Agent (remote over Tailscale SSH): add to ~/.hermes/config.yaml:\n")
+        else:
+            print("Hermes Agent: add to ~/.hermes/config.yaml:\n")
+        print(_hermes_yaml(remote=remote))
+        print()
+        if not remote:
+            print(
+                "Running Hermes on another Tailscale machine? Use:\n"
+                "  agy-at-home config hermes --remote <user>@<machine>.<tailnet>.ts.net\n"
+            )
     if client == "all":
         print(f"Any other ACP client: run {cmd} acp over stdio.")
     return 0
@@ -1064,7 +1097,25 @@ def print_config(client: str) -> int:
 def cmd_config(argv: list[str]) -> int:
     subcommands = ("set", "get", "unset", "list", "path", "edit")
     if not argv or argv[0] not in subcommands:
-        return print_config(argv[0] if argv else "all")
+        if not argv:
+            return print_config("all")
+        client = argv[0]
+        rest_client = argv[1:]
+        if client == "hermes" and rest_client:
+            p = argparse.ArgumentParser(prog="agy-at-home config hermes", add_help=False)
+            p.add_argument("--remote", default=None)
+            try:
+                parsed = p.parse_args(rest_client)
+            except SystemExit as e:
+                return int(e.code) if isinstance(e.code, int) else 2
+            if parsed.remote is not None and not parsed.remote.strip():
+                print("agy-at-home config hermes: --remote requires <user>@<tailnet-host>", file=sys.stderr)
+                return 2
+            return print_config("hermes", remote=parsed.remote.strip() if parsed.remote else None)
+        if rest_client:
+            print(f"usage: agy-at-home config [t3|zed|hermes [--remote USER@HOST]|all]", file=sys.stderr)
+            return 2
+        return print_config(client)
     sub, rest = argv[0], argv[1:]
 
     if sub == "set":
@@ -1279,11 +1330,12 @@ def cmd_logs(argv: list[str]) -> int:
 _COMPLETION_SUBCOMMANDS: dict[str, tuple[str, ...]] = {
     "setup": ("--agent", "--status", "--json", "--from", "--restart", "--yes", "--tunnel", "--account", "--port"),
     "status": ("--json",),
-    "doctor": ("--live",),
+    "doctor": ("--live", "--hermes"),
     "ask": ("-C", "-m", "--model", "-c", "--continue", "--chat", "--window", "--timeout", "--account", "-q", "--quiet"),
     "acp": (),
+    "hermes-mcp": (),
     "bridge": ("-C", "--model", "--task", "--new", "--window", "--timeout", "--account", "--probe", "--print-prompt", "--inbox-only"),
-    "config": ("t3", "zed", "all", "set", "get", "unset", "list", "path", "edit"),
+    "config": ("t3", "zed", "hermes", "all", "--remote", "set", "get", "unset", "list", "path", "edit"),
     "browser": ("show", "list", "use", "reset", "open", "restart", "stop", "--no-restart"),
     "account": ("show", "use", "reset"),
     "model": config.VALID_MODELS,

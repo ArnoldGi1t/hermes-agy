@@ -146,6 +146,23 @@ class CLITest(unittest.TestCase):
         self.assertIn(f'"commandPath": "{CLI}"', r.stdout)
         self.assertIn('"acp"', r.stdout)
 
+    def test_config_hermes_output_local_and_remote(self):
+        r = self.run_cli("config", "hermes")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("mcp_servers:", r.stdout)
+        self.assertIn("agy_at_home:", r.stdout)
+        self.assertIn('command: "agy-at-home"', r.stdout)
+        self.assertIn('args: ["hermes-mcp"]', r.stdout)
+        self.assertIn("timeout: 3600", r.stdout)
+
+        r_remote = self.run_cli("config", "hermes", "--remote", "alice@devbox.tail1234.ts.net")
+        self.assertEqual(r_remote.returncode, 0, r_remote.stderr)
+        self.assertIn("mcp_servers:", r_remote.stdout)
+        self.assertIn('command: "ssh"', r_remote.stdout)
+        self.assertIn('"alice@devbox.tail1234.ts.net"', r_remote.stdout)
+        self.assertIn('"agy-at-home", "hermes-mcp"', r_remote.stdout)
+        self.assertIn("timeout: 3600", r_remote.stdout)
+
     def test_version(self):
         r = self.run_cli("--version")
         self.assertEqual(r.returncode, 0, r.stderr)

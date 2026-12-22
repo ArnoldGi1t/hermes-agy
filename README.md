@@ -1,5 +1,7 @@
 # AGY at Home
 
+> **Fork of [Wizhill05/agy-at-home](https://github.com/Wizhill05/agy-at-home)** adding Hermes Agent integration (Tailscale Funnel support, MCP bridge, and local OpenAI-compatible proxy). See [docs/hermes.md](docs/hermes.md) for setup.
+
 **Run the Gemini web app as a coding agent on your machine.** AGY at Home combines four pieces in one repo: an [MCP](https://modelcontextprotocol.io) server (`server/`) that gives the model file and shell tools, a browser bridge (`agy_at_home/bridge.py`) that drives `gemini.google.com` over CDP, an [Agent Client Protocol](https://agentclientprotocol.com) (ACP) agent for editors like [T3 Code](https://github.com/pingdotgg/t3code) and [Zed](https://zed.dev/docs/ai/external-agents), and a terminal CLI (`agy-at-home ask`).
 
 > Not affiliated with or endorsed by Google. "AGY" here is only this project's name.
@@ -30,7 +32,7 @@
 ## Quick start
 
 ```bash
-git clone https://github.com/Wizhill05/agy-at-home.git && cd agy-at-home
+git clone https://github.com/ArnoldGi1t/hermes-agy.git agy-at-home && cd agy-at-home
 ./install.sh          # never run with sudo; it asks for your password when a step needs root
 ```
 
@@ -61,7 +63,7 @@ Paste this prompt into any coding agent (opencode free models, Claude Code, Code
 Set up AGY at Home on this Linux machine. Follow these steps in order. Do only what they say.
 
 1. Run this (it can take a few minutes; allow at least 10 minutes for the command):
-   cd ~ && (test -d agy-at-home || git clone https://github.com/Wizhill05/agy-at-home.git) && cd agy-at-home && git pull --ff-only && AGY_AT_HOME_AGENT=1 ./install.sh --yes
+   cd ~ && (test -d agy-at-home || git clone https://github.com/ArnoldGi1t/hermes-agy.git agy-at-home) && cd agy-at-home && git pull --ff-only && AGY_AT_HOME_AGENT=1 ./install.sh --yes
    - Exit 0: go to step 2.
    - Exit 10: show the user the command it printed, ask them to run it in their own terminal, wait until they say done, then go to step 2.
    - Any other exit: show the user the output and stop.
@@ -160,7 +162,7 @@ Every command supports `--help` (`agy-at-home help <command>`). See [docs/cli.md
 | Command | What it does |
 |---|---|
 | `setup`, `status`, `doctor` | Guided setup, one-screen status (`--json`), and full diagnostics (`--live`) |
-| `ask`, `acp`, `bridge` | Ask from the terminal, run as an ACP editor agent, or drive the bridge directly |
+| `ask`, `acp`, `hermes-mcp`, `openai-proxy`, `bridge` | Ask from the terminal, run as an ACP editor agent, run as a Hermes MCP server, run a local OpenAI-compatible model proxy, or drive the bridge directly |
 | `config`, `browser`, `account`, `model`, `connector` | Change everyday settings, pick/open/restart the browser, switch account/model, view or rename the connector |
 | `server`, `tunnel`, `logs` | Control the MCP server and public tunnel, view server/browser/setup logs |
 | `update`, `completion`, `version`, `uninstall` | Update, shell completions (`bash`/`zsh`/`fish`), version check, and clean removal |
@@ -172,6 +174,7 @@ Print the snippet for your editor and add it to its settings:
 ```bash
 agy-at-home config t3     # ~/.t3/userdata/settings.json under providerInstances
 agy-at-home config zed    # ~/.config/zed/settings.json under agent_servers
+agy-at-home config hermes # ~/.hermes/config.yaml under mcp_servers (see docs/hermes.md)
 ```
 
 In T3 Code, pick **AGY at Home** as the provider (`best`, `deep`, `fast` or `auto`) in a thread, or delegate to it from another agent:

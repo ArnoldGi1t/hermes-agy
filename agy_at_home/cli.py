@@ -15,7 +15,7 @@ import uuid
 from pathlib import Path
 from typing import Callable
 
-from agy_at_home import VERSION, acp, commands, config, doctor, runner, setup, uninstall
+from agy_at_home import VERSION, acp, commands, config, doctor, hermes_mcp, openai_proxy, runner, setup, uninstall
 
 CLI_DOCS = "https://github.com/Wizhill05/agy-at-home/blob/main/docs/cli.md"
 
@@ -208,14 +208,58 @@ def _cmd_acp(argv: list[str]) -> int:
     return 0
 
 
-def _cmd_doctor(argv: list[str]) -> int:
-    p = argparse.ArgumentParser(prog="agy-at-home doctor", add_help=False)
-    p.add_argument("--live", action="store_true")
+def _cmd_hermes_mcp(argv: list[str]) -> int:
+    if argv:
+        print("usage: agy-at-home hermes-mcp", file=sys.stderr)
+        return 2
+    if sys.stdin.isatty():
+        print("(agy-at-home hermes-mcp waits for an MCP client on stdin; press Ctrl-C to quit.)", file=sys.stderr)
+    try:
+        asyncio.run(hermes_mcp.serve())
+    except KeyboardInterrupt:
+        return 130
+    return 0
+
+
+def _cmd_openai_proxy(argv: list[str]) -> int:
+    p = argparse.ArgumentParser(prog="agy-at-home openai-proxy", add_help=False)
+    p.add_argument("--host", default=openai_proxy.DEFAULT_HOST)
+    p.add_argument("--port", type=int, default=openai_proxy.DEFAULT_PORT)
+    p.add_argument("-C", "--cwd", default="")
+    p.add_argument("-m", "--model", default=config.current_default_model())
+    p.add_argument("--chat", action="store_true")
+    p.add_argument("--window", default=None)
+    p.add_argument("--timeout", default=None)
+    p.add_argument("--account", default=None)
     try:
         args = p.parse_args(argv)
     except SystemExit as e:
         return int(e.code) if isinstance(e.code, int) else 2
-    return doctor.doctor(live=args.live)
+    if args.model not in config.VALID_MODELS:
+        print(f"agy-at-home openai-proxy: invalid model {args.model!r}", file=sys.stderr)
+        return 2
+    proxy_cfg = openai_proxy.ProxyConfig(
+        host=args.host,
+        port=args.port,
+        cwd=args.cwd,
+        default_model=args.model,
+        task=not args.chat,
+        window=args.window,
+        timeout=args.timeout,
+        account=args.account,
+    )
+    return openai_proxy.serve(proxy_cfg)
+
+
+def _cmd_doctor(argv: list[str]) -> int:
+    p = argparse.ArgumentParser(prog="agy-at-home doctor", add_help=False)
+    p.add_argument("--live", action="store_true")
+    p.add_argument("--hermes", action="store_true")
+    try:
+        args = p.parse_args(argv)
+    except SystemExit as e:
+        return int(e.code) if isinstance(e.code, int) else 2
+    return doctor.doctor(live=args.live, hermes=args.hermes)
 
 
 def _cmd_bridge(argv: list[str]) -> int:
@@ -311,16 +355,18 @@ Exit codes:
 """
 
 HELP_DOCTOR = """Usage:
-  agy-at-home doctor [--live]
+  agy-at-home doctor [--live] [--hermes]
 
 Check every part of the AGY at Home setup (config, MCP server, public URL, Tailscale,
 bridge, agent-browser, browser binary/profile, and ACP client registration).
 
 Options:
   --live    send a one-word test question through the Gemini web app end to end
+  --hermes  enforce Tailscale Funnel, PUBLIC_URL match, and Hermes MCP bridge checks
 
 Examples:
   agy-at-home doctor
+  agy-at-home doctor --hermes
   agy-at-home doctor --live
 
 Exit codes:
@@ -377,6 +423,42 @@ Examples:
   agy-at-home config t3
 """
 
+HELP_HERMES_MCP = """Usage:
+  agy-at-home hermes-mcp
+
+Run the MCP (Model Context Protocol) JSON-RPC 2.0 server over stdin/stdout for
+Hermes Agent. Exposes web_ai_ask, web_ai_status, web_ai_cancel, web_ai_sessions,
+and web_ai_health on top of the shared AGY at Home runner.
+
+Examples:
+  agy-at-home hermes-mcp
+  agy-at-home config hermes
+  agy-at-home doctor --hermes
+"""
+
+HELP_OPENAI_PROXY = """Usage:
+  agy-at-home openai-proxy [options]
+
+Run a local OpenAI-compatible HTTP server (POST /v1/chat/completions,
+GET /v1/models, GET /health) on 127.0.0.1 so clients like Hermes Agent can use
+AGY at Home directly as their primary model via provider: "custom".
+
+Options:
+  --host HOST           bind address (default: 127.0.0.1)
+  --port PORT           listen port (default: 8792)
+  -C, --cwd DIR         workspace folder for .agy-at-home/ state
+                        (default: ~/.hermes/agy-proxy-workspace)
+  -m, --model MODEL     default model: best, deep, fast, auto, or code (default: best)
+  --chat                turn off Task mode (Task mode is on by default)
+  --window MIN          minutes to keep the chat open for follow-ups (default: 0)
+  --timeout SEC         seconds to wait for an answer (default: 3600)
+  --account EMAIL       require a specific Google account in the browser
+
+Examples:
+  agy-at-home openai-proxy
+  agy-at-home openai-proxy --port 8792 --model best
+"""
+
 HELP_BRIDGE = """Usage:
   agy-at-home bridge [options] [QUESTION]
   agy-at-home bridge --probe [--account EMAIL]
@@ -413,7 +495,7 @@ Exit codes:
 """
 
 HELP_CONFIG = f"""Usage:
-  agy-at-home config [t3|zed|all]
+  agy-at-home config [t3|zed|hermes [--remote USER@HOST]|all]
   agy-at-home config list
   agy-at-home config get KEY
   agy-at-home config set KEY VALUE
@@ -421,20 +503,23 @@ HELP_CONFIG = f"""Usage:
   agy-at-home config path
   agy-at-home config edit
 
-Print ACP client configuration snippets (t3, zed, all) or manage AGY_AT_HOME_*
+Print client configuration snippets (t3, zed, hermes, all) or manage AGY_AT_HOME_*
 settings in {config.CONFIG}.
 
 Subcommands:
-  t3 | zed | all        print editor registration snippet (default: all)
-  list                  show effective values for documented settings (config/env/default)
-  get KEY               print the value of KEY from the config file (exit 1 if unset)
-  set KEY VALUE         save KEY=VALUE in the config file (KEY must match AGY_AT_HOME_*)
-  unset KEY             remove KEY from the config file
-  path                  print the config file path
-  edit                  open the config file in $VISUAL / $EDITOR (fallback: nano, vi)
+  t3 | zed | hermes | all  print client registration snippet (default: all)
+                           for hermes, pass --remote <user>@<tailnet-host> for SSH-over-Tailscale
+  list                     show effective values for documented settings (config/env/default)
+  get KEY                  print the value of KEY from the config file (exit 1 if unset)
+  set KEY VALUE            save KEY=VALUE in the config file (KEY must match AGY_AT_HOME_*)
+  unset KEY                remove KEY from the config file
+  path                     print the config file path
+  edit                     open the config file in $VISUAL / $EDITOR (fallback: nano, vi)
 
 Examples:
   agy-at-home config t3
+  agy-at-home config hermes
+  agy-at-home config hermes --remote user@box.tail1234.ts.net
   agy-at-home config list
   agy-at-home config set AGY_AT_HOME_MODEL fast
   agy-at-home config unset AGY_AT_HOME_BROWSER
@@ -748,6 +833,18 @@ COMMANDS: dict[str, CommandSpec] = {
         HELP_ACP,
         _cmd_acp,
     ),
+    "hermes-mcp": CommandSpec(
+        "Use",
+        "speak MCP over stdin/stdout for Hermes Agent",
+        HELP_HERMES_MCP,
+        _cmd_hermes_mcp,
+    ),
+    "openai-proxy": CommandSpec(
+        "Use",
+        "expose AGY at Home as a local OpenAI-compatible HTTP model server",
+        HELP_OPENAI_PROXY,
+        _cmd_openai_proxy,
+    ),
     "bridge": CommandSpec(
         "Use",
         "run the low-level browser bridge directly",
@@ -757,7 +854,7 @@ COMMANDS: dict[str, CommandSpec] = {
     # Change settings
     "config": CommandSpec(
         "Change settings",
-        "client snippets (t3|zed|all) or read/edit AGY_AT_HOME_* settings",
+        "client snippets (t3|zed|hermes|all) or read/edit AGY_AT_HOME_* settings",
         HELP_CONFIG,
         commands.cmd_config,
     ),
@@ -911,7 +1008,7 @@ def _migrate_model_default() -> None:
 
 def main(argv: list[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else list(argv)
-    if not args or args[0] in ("ask", "acp", "--acp", "status", "model", "config"):
+    if not args or args[0] in ("ask", "acp", "--acp", "hermes-mcp", "openai-proxy", "status", "model", "config"):
         _migrate_model_default()
     if not args:
         if sys.stdin.isatty():
