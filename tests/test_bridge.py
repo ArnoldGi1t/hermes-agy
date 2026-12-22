@@ -542,6 +542,30 @@ class BridgePlansAndErrorsTest(unittest.TestCase):
         self.assertIn("model: Deeper analysis", err)
         self.assertEqual(bridge.known_plan("user@example.com"), "paid")
 
+    def test_best_accepts_already_selected_neon_without_clicking_picker(self) -> None:
+        for label in ("Neon", "Gemini Neon"):
+            with self.subTest(label=label):
+                fb = FakeBrowser(allowed_modes={"Auto"}, initial_mode=label)
+                err = self._best(fb)
+                self.assertEqual(fb.mode, label)
+                self.assertFalse(self._tried_deep(fb))
+                self.assertIn(f"model: {label}", err)
+                self.assertEqual(bridge.known_plan("user@example.com"), "paid")
+
+    def test_deep_and_fast_accept_codename_labels_without_clicking_picker(self) -> None:
+        for model, label in (("deep", "Neon"), ("deep", "Gemini Neon"), ("fast", "Hydrogen")):
+            with self.subTest(model=model, label=label):
+                fb = FakeBrowser(allowed_modes={"Auto"}, initial_mode=label)
+                err = io.StringIO()
+                with tempfile.TemporaryDirectory() as tmp, \
+                        mock.patch.object(bridge, "ensure_browser"), \
+                        mock.patch("time.sleep"), \
+                        redirect_stderr(err):
+                    bridge.start_chat(fb, Path(tmp), "q1", "hello", 0, model, task=False, account="")
+                self.assertEqual(fb.mode, label)
+                self.assertFalse(self._tried_deep(fb))
+                self.assertIn(f"model: {label}", err.getvalue())
+
     def test_best_falls_back_to_auto_on_a_free_account_and_remembers(self) -> None:
         fb = FakeBrowser(allowed_modes={"Auto"}, upgrade_on_locked=True, initial_mode="Auto")
         err = self._best(fb)

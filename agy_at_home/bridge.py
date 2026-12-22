@@ -93,6 +93,7 @@ MODELS = {
     "auto": "Auto",
 }
 _MODEL_ALIASES = {"neon": "deep", "hydrogen": "fast"}
+_CANONICAL_ALIASES = {v: k for k, v in _MODEL_ALIASES.items()}
 
 
 class BridgeError(RuntimeError):
@@ -878,11 +879,16 @@ def _select_mode(br: Browser, want: str, alias: str | None = None) -> tuple[bool
         return True, current, False
 
     br.run("click", br.ref(r'button "(?:Open mode picker|Selected model:)'))
-    br.run("wait", "600")
     # The picker button shows the model's name once a mode is picked on paid accounts ("Gemini Neon"),
     # and the menu item carries it after the mode label ("Deeper analysis 4 Neon"): accept either.
-    item = re.search(rf'menuitemradio "(?:Selected )?{re.escape(want)}\b([^"]*)"[^\n]*?\bref=(e\d+)',
-                     br.run("snapshot", "-i"), re.I)
+    item = None
+    for attempt in range(4):
+        br.run("wait", "600" if attempt == 0 else "300")
+        menu_snap = br.run("snapshot", "-i")
+        item = re.search(rf'menuitemradio "(?:Selected )?{re.escape(want)}\b([^"]*)"[^\n]*?\bref=(e\d+)',
+                         menu_snap, re.I)
+        if item or re.search(r"\bmenuitemradio\b", menu_snap):
+            break
     codename = item.group(1).split()[-1] if item and item.group(1).split() else None
     if codename and codename.lower() != want.lower():
         alias = codename
@@ -1322,7 +1328,7 @@ def select_best_mode(br: Browser, account: str) -> str:
     who = account or "this account"
     plan = known_plan(account)
     if plan != "free":
-        ok, current, asked_upgrade = _select_mode(br, MODELS["deep"])
+        ok, current, asked_upgrade = _select_mode(br, MODELS["deep"], alias=_CANONICAL_ALIASES.get("deep"))
         if ok:
             if plan != "paid":
                 remember_plan(account, True)
@@ -1392,7 +1398,7 @@ def start_chat(br: Browser, project: Path, qid: str, question: str, window: int,
     elif model:
         resolved = _MODEL_ALIASES.get(model, model)
         want = MODELS[resolved]
-        alias = model if model in _MODEL_ALIASES else None
+        alias = model if model in _MODEL_ALIASES else _CANONICAL_ALIASES.get(resolved)
         ok, current, asked_upgrade = _select_mode(br, want, alias=alias)
         if asked_upgrade:
             raise PlanError(
