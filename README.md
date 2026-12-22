@@ -1,3 +1,40 @@
+```text
+  ⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⣀⣤⣤⣶⣶⣏⣉⠉⠉⠙⠓⠲⠤⣀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀
+  ⠀⠀⠀⠀⠀⠀⠀⢀⡤⠖⠋⠁⠀⠀⠉⠉⠛⢿⣿⣦⡀⠀⠀⠀⠀⠙⠢⡀⠀⠀⠀⠀⠀⠀⠀⠀
+  ⠀⠀⠀⠀⠀⣠⠞⠁⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⡙⢿⣿⣦⠀⠀⠀⠀⠀⠘⣦⡀⠀⠀⠀⠀⠀⠀
+  ⠀⠀⠀⢠⣞⠁⠀⠀⡀⠀⢀⣀⠀⠀⠀⣰⣴⣿⡟⢢⣿⣿⣧⣀⣤⣀⣴⣿⡏⢳⡀⠀⠀⠀⠀⠀
+  ⠀⠀⢠⢿⣿⣿⣶⢼⠿⠶⠾⠻⠿⠶⢿⢿⡿⠀⠀⠀⠉⣿⣿⣇⠙⠂⠁⠙⠀⠀⢷⠀⠀⠀⠀⠀   ██╗  ██╗███████╗██████╗ ███╗   ███╗███████╗███████╗
+  ⠀⢀⡏⠀⠀⠉⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠸⡉⠩⠀⠀⠀⠀⠀⠀⠈⣇⠀⠀⠀⠀   ██║  ██║██╔════╝██╔══██╗████╗ ████║██╔════╝██╔════╝
+  ⠀⢸⠀⠀⠀⠀⠀⠀⠀⠀⠀⠈⣆⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⢸⠀⠀⠀⠀   ███████║█████╗  ██████╔╝██╔████╔██║█████╗  ███████╗
+  ⠀⢸⡀⠀⠀⠀⠀⠀⢳⣄⣀⢀⣨⣦⣀⣀⣀⣀⡀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠈⡇⠀⠀⠀   ██╔══██║██╔══╝  ██╔══██╗██║╚██╔╝██║██╔══╝  ╚════██║
+  ⠀⠀⠳⡀⢀⡀⠰⠾⣿⣿⣿⣯⡄⠀⣩⢻⣿⣿⣿⠀⠀⠀⠠⠤⢤⠀⠀⠀⠀⠀⠀⠀⢳⠀⠀⠀   ██║  ██║███████╗██║  ██║██║ ╚═╝ ██║███████╗███████║
+  ⠀⠀⠀⠈⠒⢿⠀⢧⣼⣿⣿⣿⣿⣶⣿⣿⣿⣿⡟⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠘⡆⠀⠀   ╚═╝  ╚═╝╚══════╝╚═╝  ╚═╝╚═╝     ╚═╝╚══════╝╚══════╝
+  ⠀⠀⠀⠀⠀⢸⠀⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⡇⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⢣⠀⠀                     ×  A G Y   A T   H O M E
+  ⠀⠀⠀⠀⠀⡼⠀⣿⢿⣿⣿⣿⣿⣿⣿⣿⣿⣿⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠸⡄⠀
+  ⠀⠀⠀⠀⠀⡇⠀⢹⣶⣶⣿⣿⣿⣿⣿⣿⣿⡟⠀⠀⠀⡄⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⢧⠀     ───────────────────────────────────────────────
+  ⢠⢾⠂⠀⢠⠇⠀⠀⠻⣿⣿⣿⣿⣿⣿⣿⣿⡇⠀⠀⣰⡇⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠘⡆     ☤  Hermes Agent  ·  Gemini Web Bridge  ·  MCP
+  ⣾⠸⡀⠀⡼⠀⠀⠀⠀⠙⠛⠛⠛⠛⠻⣿⣿⡇⠀⠀⣠⣴⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⢧        Tailscale Funnel  ·  OpenAI-Compatible Proxy
+  ⣿⡄⠈⠉⠀⢀⡆⠀⠀⠀⠀⠀⠀⠀⠀⠈⠿⠃⠀⠀⠙⠋⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⢸     ───────────────────────────────────────────────
+  ⠹⣌⠒⠶⠾⠋⠀⢠⠂⠀⠀⠀⠀⠀⢀⣀⣴⣿⣦⡀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⢸
+  ⠀⠈⠓⠦⡤⣤⡴⠋⠀⠀⠀⠀⠀⠀⠈⢿⣿⣿⣿⠟⣃⣄⡤⢀⣠⣤⣤⣤⣒⢤⡀⠀⠀⠀⠀⡞
+  ⠀⠀⠀⠀⠑⠦⢤⠤⡞⠀⠀⠀⠀⠀⠀⠈⣛⣩⣴⣾⡿⢋⣴⣿⣿⣿⣿⣿⣿⣿⣟⢆⠀⢀⠜⠁
+  ⠀⠀⠀⠀⠀⠀⢠⣞⣀⣀⣀⣀⣤⣀⣊⣼⣿⣿⣋⣿⣡⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣸⠁⠀⠀
+```
+
+<p align="center">
+  <a href="docs/hermes.md"><img src="https://img.shields.io/badge/Hermes_Agent-Setup_Guide-FFD700?style=for-the-badge" alt="Hermes Agent Setup Guide"></a>
+  <a href="https://github.com/Wizhill05/agy-at-home"><img src="https://img.shields.io/badge/Fork_of-Wizhill05%2Fagy--at--home-24292F?style=for-the-badge&logo=github" alt="Fork of Wizhill05/agy-at-home"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-2EA44F?style=for-the-badge" alt="License: MIT"></a>
+  <img src="https://img.shields.io/badge/Python-3.10%2B-3776AB?style=for-the-badge&logo=python&logoColor=white" alt="Python 3.10+">
+</p>
+
+<p align="center">
+  <a href="#quick-start">Quick Start</a> ·
+  <a href="docs/hermes.md">Hermes Integration</a> ·
+  <a href="#how-it-works">How It Works</a> ·
+  <a href="docs/setup.md">Manual Setup</a>
+</p>
+
 # AGY at Home
 
 > **Fork of [Wizhill05/agy-at-home](https://github.com/Wizhill05/agy-at-home)** adding Hermes Agent integration (Tailscale Funnel support, MCP bridge, and local OpenAI-compatible proxy). See [docs/hermes.md](docs/hermes.md) for setup.
