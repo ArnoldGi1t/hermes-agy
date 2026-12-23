@@ -167,6 +167,37 @@ class TestOpenAIProxyServer(unittest.TestCase):
         self.assertEqual(content, "reply:best:stream test")
         self.assertEqual(chunks[-1]["choices"][0]["finish_reason"], "stop")
 
+    def test_session_title_request_handled_locally(self) -> None:
+        code, raw = self._post(
+            "/v1/chat/completions",
+            {
+                "model": "best",
+                "messages": [
+                    {"role": "system", "content": "You name chat sessions."},
+                    {"role": "user", "content": "What is the current effort level for this session"},
+                ],
+                "response_format": {
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": "session_title",
+                        "strict": True,
+                        "schema": {
+                            "type": "object",
+                            "properties": {"title": {"type": "string"}},
+                            "required": ["title"],
+                            "additionalProperties": False,
+                        },
+                    },
+                },
+                "stream": False,
+            },
+        )
+        self.assertEqual(code, 200)
+        data = json.loads(raw)
+        payload = json.loads(data["choices"][0]["message"]["content"])
+        self.assertEqual(payload["title"], "What is the current effort level for")
+        self.assertEqual(self.calls, [])
+
 
 if __name__ == "__main__":
     unittest.main()

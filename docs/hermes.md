@@ -61,6 +61,11 @@ Set up AGY at Home with Hermes Agent integration on this Linux machine. Follow t
          provider: "custom"
          api_key: "agy-at-home-local"
          base_url: "http://127.0.0.1:8792/v1"
+       auxiliary:
+         title_generation:
+           model_upgrade_enabled: false
+         background_review:
+           enabled: false
      and create + enable a systemd user service `~/.config/systemd/user/agy-at-home-openai-proxy.service` running `agy-at-home openai-proxy --host 127.0.0.1 --port 8792 --model best`.
    - MCP Tool Mode (`hermes-mcp`): run `agy-at-home config hermes` and merge the `mcp_servers.agy_at_home` block into `~/.hermes/config.yaml` without overwriting other settings.
 
@@ -151,18 +156,24 @@ Open `https://gemini.google.com/u/<n>/customize/connectors` in the AGY at Home b
    systemctl --user enable --now agy-at-home-openai-proxy
    ```
 
-2. Point Hermes's `model:` block in `~/.hermes/config.yaml` at the local proxy:
+2. Point Hermes's `model:` block in `~/.hermes/config.yaml` at the local proxy, and disable Hermes's post-turn background model calls so it doesn't spawn unprompted browser sessions:
    ```yaml
    model:
      default: "best"
      provider: "custom"
      api_key: "agy-at-home-local"
      base_url: "http://127.0.0.1:8792/v1"
+
+   auxiliary:
+     title_generation:
+       model_upgrade_enabled: false
+     background_review:
+       enabled: false
    ```
 
 3. Start Hermes (`hermes`). You can switch model presets inside Hermes with `/model fast`, `/model deep`, `/model code`, `/model best`, or `/model auto`.
 
-> **Tip on Hermes auxiliary title generation:** Hermes sends a separate background `title_generation` request with a 30-second timeout after your first message. Because a Gemini web turn can take 30–60+ seconds, title generation may log a timeout warning while your main chat response succeeds normally. This is harmless, or you can raise `auxiliary.title_generation.timeout` (or point `auxiliary.title_generation` at a fast local/API model) in `~/.hermes/config.yaml`.
+> **Note on Hermes background calls (`title_generation` / `background_review`):** By default, Hermes sends a background `session_title` JSON-schema request after turns (and a `background_review` fork periodically). `agy-at-home openai-proxy` intercepts `session_title` requests and answers them locally in-process without opening a browser session, and setting `model_upgrade_enabled: false` and `background_review.enabled: false` above prevents Hermes from sending those background requests altogether.
 
 ### Mode B: Use AGY at Home as an MCP Tool Server (`hermes-mcp`)
 
@@ -264,4 +275,4 @@ Run a harmless read-only test prompt from Hermes (or via `agy-at-home doctor --l
 | `tailscale funnel status` says access denied | Non-root user lacks Tailscale operator permission | Run `sudo tailscale set --operator=$USER` in your own terminal. |
 | `PUBLIC_URL` mismatch in `doctor --hermes` | `server.env` still points to an old host or non-Tailscale tunnel | Set `PUBLIC_URL=https://<machine>.<tailnet>.ts.net` in `~/.config/agy-at-home/server.env` and run `agy-at-home server restart`. |
 | `active_run_conflict` from `web_ai_ask` | Another run is already active in the same `cwd` | Poll `web_ai_status` for the active `job_id`, or cancel it with `web_ai_cancel`. |
-| `title_generation` timeout in Hermes logs | Hermes's auxiliary title call has a 30s timeout, shorter than a Gemini web turn | Harmless; your main reply still completes. Optionally raise `auxiliary.title_generation.timeout` in `~/.hermes/config.yaml`. |
+| Unprompted extra browser sessions / `title_generation` timeouts | Hermes sent a background `session_title` or `background_review` call to `openai-proxy` | Update to the latest `openai-proxy` (which handles `session_title` locally), restart `agy-at-home-openai-proxy.service`, and set `auxiliary.title_generation.model_upgrade_enabled: false` and `auxiliary.background_review.enabled: false` in `~/.hermes/config.yaml`. |

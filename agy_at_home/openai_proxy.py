@@ -101,6 +101,33 @@ def content_to_text(content: Any) -> str:
     return str(content)
 
 
+def _is_session_title_request(req: dict[str, Any]) -> bool:
+    """Return True for Hermes-style background session_title JSON-schema requests."""
+    rf = req.get("response_format")
+    if not isinstance(rf, dict) or rf.get("type") != "json_schema":
+        return False
+    js = rf.get("json_schema")
+    return isinstance(js, dict) and js.get("name") == "session_title"
+
+
+def _derive_local_title(messages: list[dict[str, Any]]) -> str:
+    """Build a short deterministic title locally without opening a browser session."""
+    text = ""
+    for msg in reversed(messages):
+        if str(msg.get("role") or "").strip().lower() == "user":
+            text = content_to_text(msg.get("content")).strip()
+            if text:
+                break
+    cleaned = re.sub(r"\s+", " ", text).strip()
+    if not cleaned:
+        return "New conversation"
+    words = cleaned.split(" ")
+    title = " ".join(words[:7])
+    if len(title) > 60:
+        title = title[:57].rstrip() + "..."
+    return title
+
+
 def derive_session_id(messages: list[dict[str, Any]], explicit_sid: str | None = None) -> str:
     """Return a valid AGY at Home session ID for an OpenAI message history."""
     if explicit_sid:
@@ -359,18 +386,43 @@ def create_server(proxy_cfg: ProxyConfig) -> ThreadingHTTPServer:
 
             stream = bool(req.get("stream", False))
             model = resolve_model(req.get("model"), proxy_cfg.default_model)
+            completion_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
+
+            if _is_session_title_request(req):
+                title_json = json.dumps({"title": _derive_local_title(messages)})
+                _log("handled session_title request locally without opening a browser session")
+                if stream:
+                    self._send_stream_text(completion_id, model, title_json)
+                else:
+                    self._send_json(200, _completion_payload(completion_id, model, title_json))
+                return
+
             explicit_sid = self.headers.get("X-Session-Id") or (
                 req.get("user") if isinstance(req.get("user"), str) else None
             )
             sid = derive_session_id(messages, explicit_sid)
-
-            completion_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
             lock = cwd_locks.get(workspace)
 
             if stream:
                 self._handle_stream(completion_id, sid, model, messages, lock)
             else:
                 self._handle_sync(completion_id, sid, model, messages, lock)
+
+        def _send_stream_text(self, completion_id: str, model: str, text: str) -> None:
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(_sse_chunk(completion_id, model, {"role": "assistant", "content": ""}, None))
+                if text:
+                    self.wfile.write(_sse_chunk(completion_id, model, {"content": text}, None))
+                self.wfile.write(_sse_chunk(completion_id, model, {}, "stop"))
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+            except OSError:
+                return
 
         def _execute_turn(
             self,
