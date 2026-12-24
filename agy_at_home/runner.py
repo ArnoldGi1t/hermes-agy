@@ -334,7 +334,7 @@ async def run_turn(session: Session, text: str, sink: Sink) -> str:
     timeout = str(session.timeout) if session.timeout is not None else config.TIMEOUT
 
     argv = [*config.BRIDGE_CMD, "-C", session.cwd, "--model", session.model]
-    thinking = session.thinking or config.current_default_thinking()
+    thinking = None if session.task else (session.thinking or config.current_default_thinking())
     if thinking:
         argv.extend(["--thinking", thinking])
     if session.task:

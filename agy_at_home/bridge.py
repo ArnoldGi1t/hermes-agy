@@ -1492,10 +1492,7 @@ def start_chat(br: Browser, project: Path, qid: str, question: str, window: int,
             )
         log(f"model: {current}")
         _PICKED_LABEL = current
-    if thinking:
-        updated_label = _select_thinking_level(br, thinking)
-        if updated_label:
-            _PICKED_LABEL = updated_label
+    in_task_mode = False
     if task:   # Task mode (the Chat/Task switch under the prompt box)
         task_btn = find_task_toggle(br, shown_email or account)
         if task_btn:
@@ -1507,11 +1504,19 @@ def start_chat(br: Browser, project: Path, qid: str, question: str, window: int,
                 '[...document.querySelectorAll("[role=\\"textbox\\"]")].some(el => /describe (a )?task/i.test(el.getAttribute("aria-label") || ""))',
                 15000,
             )
+            in_task_mode = True
             log("mode: Task")
         elif _task_mode_known(shown_email or account):
             log(f"the Task switch didn't load within {TASK_TOGGLE_WAIT}s (slow connection?); using Chat for this chat")
         else:
             log("this account has no Task mode; using Chat")
+    if thinking:
+        if in_task_mode:
+            log(f"thinking: skipped ({thinking}) — Gemini Task mode always uses standard thinking")
+        else:
+            updated_label = _select_thinking_level(br, thinking)
+            if updated_label:
+                _PICKED_LABEL = updated_label
     dlg = _visible_dialog(br)
     if dlg:
         heading = dlg.get("heading") or ""
@@ -1615,7 +1620,7 @@ def _main(argv: list[str] | None = None) -> int:
                     help="model for a new chat: best (Deeper analysis on a paid plan, Auto otherwise), deep, fast, code, "
                          "or auto (default: whatever the UI has selected)")
     ap.add_argument("--thinking", choices=list(THINKING_LEVELS), default=None,
-                    help="thinking level for models that support it: low, medium, or high")
+                    help="thinking level in Chat mode for models that support it: low, medium, or high (ignored in Task mode)")
     ap.add_argument("--new", action="store_true", help="always start a new chat")
     ap.add_argument("--inbox-only", action="store_true",
                     help="never touch the browser: queue for the open session, fail (exit 4) if there is none")
@@ -1663,7 +1668,7 @@ def _main(argv: list[str] | None = None) -> int:
     br = Browser(project)
     t0 = time.time()
 
-    effective_thinking = a.thinking or _NEON_EFFORTS.get(a.model or "")
+    effective_thinking = None if a.task else (a.thinking or _NEON_EFFORTS.get(a.model or ""))
 
     def new_session(st: dict, qid: str) -> None:
         st["session"] = {"id": secrets.token_hex(4), "started": time.time(),

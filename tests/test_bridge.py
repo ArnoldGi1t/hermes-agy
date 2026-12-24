@@ -1242,6 +1242,57 @@ class BridgePlansAndErrorsTest(unittest.TestCase):
         self.assertIsNone(label3)
         self.assertIn(("press", "Escape"), tb3.commands)
 
+    def test_start_chat_skips_thinking_in_task_mode(self) -> None:
+        from unittest import mock
+
+        class DummyBrowser:
+            def __init__(self) -> None:
+                self.commands: list[tuple[str, ...]] = []
+
+            def close_tabs(self) -> None:
+                pass
+
+            def open_tab(self, url: str) -> None:
+                pass
+
+            def wait_fn(self, expr: str, timeout: int = 0) -> None:
+                pass
+
+            def run(self, *args: str, check: bool = True, timeout: int = 60) -> str:
+                self.commands.append(args)
+                return ""
+
+            def ref(self, pattern: str) -> str:
+                return "@e99"
+
+        calls: list[str] = []
+
+        def fake_select_thinking(br: object, level: str) -> str:
+            calls.append(level)
+            return f"Gemini Neon {level.capitalize()}"
+
+        br = DummyBrowser()
+        with (
+            mock.patch.object(bridge, "ensure_browser"),
+            mock.patch.object(bridge, "wait_page_loaded"),
+            mock.patch.object(bridge, "check_account", return_value="user@example.com"),
+            mock.patch.object(bridge, "select_best_mode", return_value="Gemini Neon"),
+            mock.patch.object(bridge, "find_task_toggle", return_value="@e50"),
+            mock.patch.object(bridge, "_select_thinking_level", side_effect=fake_select_thinking),
+            mock.patch.object(bridge, "_visible_dialog", return_value=None),
+            mock.patch.object(bridge, "_open_connector_menu", side_effect=StopIteration("stop-after-mode")),
+        ):
+            # Task mode active -> _select_thinking_level is NOT called
+            with self.assertRaises(StopIteration):
+                bridge.start_chat(br, Path("."), "q1", "hi", 0, "best", task=True, thinking="high")
+            self.assertEqual(calls, [])
+            self.assertIn(("click", "@e50"), br.commands)
+
+            # Chat mode (task=False) -> _select_thinking_level IS called
+            with self.assertRaises(StopIteration):
+                bridge.start_chat(br, Path("."), "q2", "hi", 0, "best", task=False, thinking="high")
+            self.assertEqual(calls, ["high"])
+
 
 if __name__ == "__main__":
     unittest.main()

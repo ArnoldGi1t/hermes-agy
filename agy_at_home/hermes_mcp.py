@@ -51,7 +51,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "thinking": {
                     "type": "string",
                     "enum": list(config.VALID_THINKING),
-                    "description": "Optional thinking level for models that support it: low, medium, or high.",
+                    "description": "Optional thinking level in Chat mode (task=false) for models that support it: low, medium, or high (ignored in Task mode).",
                 },
                 "session_id": {
                     "type": "string",

@@ -100,7 +100,7 @@ def _cmd_ask(argv: list[str]) -> int:
     p.add_argument("-m", "--model", choices=config.VALID_MODELS, default=None,
                    help=f"model to use (default: {config.DEFAULT_MODEL}, or the continued session's model)")
     p.add_argument("--thinking", choices=config.VALID_THINKING, default=None,
-                   help="thinking level for models that support it (low, medium, high)")
+                   help="thinking level in Chat mode for models that support it (low, medium, high; ignored in Task mode)")
     p.add_argument("-c", "--continue", dest="cont", action="store_true",
                    help="continue the last ask session for this folder")
     p.add_argument("--chat", action="store_true", help="turn off Task mode")
