@@ -1167,6 +1167,81 @@ class BridgePlansAndErrorsTest(unittest.TestCase):
         self.assertTrue(fb_err.sent_enter)
         self.assertFalse(fb_err.sent_click)
 
+    def test_select_thinking_level(self) -> None:
+        class ThinkingBrowser:
+            def __init__(self, *, has_menu: bool = True, selected: str = "Low") -> None:
+                self.has_menu = has_menu
+                self.selected = selected
+                self.state = "closed"
+                self.commands: list[tuple[str, ...]] = []
+
+            def try_ref(self, pattern: str, tries: int = 1, delay: float = 0.0) -> str | None:
+                if "Open mode picker" in pattern:
+                    return "@e1"
+                return None
+
+            def run(self, *args: str, check: bool = True, timeout: int = 60) -> str:
+                self.commands.append(args)
+                if args == ("click", "@e1"):
+                    self.state = "mode_menu"
+                    return ""
+                if args == ("click", "@e20"):
+                    self.state = "thinking_menu"
+                    return ""
+                if args[0] == "click" and args[1] in ("@e31", "@e32", "@e33"):
+                    mapping = {"@e31": "Low", "@e32": "Medium", "@e33": "High"}
+                    self.selected = mapping[args[1]]
+                    self.state = "closed"
+                    return ""
+                if args == ("press", "Escape"):
+                    self.state = "closed"
+                    return ""
+                if args[:2] == ("snapshot", "-i"):
+                    suffix = "" if self.selected == "Low" else f" {self.selected}"
+                    header = f'button "Selected model: Gemini Neon{suffix}" [ref=e1]\n'
+                    if self.state == "mode_menu":
+                        lines = [
+                            header,
+                            'menuitemradio "Selected Deeper analysis 4 Neon" [checked] [ref=e11]',
+                        ]
+                        if self.has_menu:
+                            lines.append('menuitem "Thinking level" [ref=e20]')
+                        return "\n".join(lines)
+                    if self.state == "thinking_menu":
+                        def item(name: str, ref: str) -> str:
+                            if self.selected == name:
+                                return f'menuitemradio "Selected {name}" [checked] [ref={ref}]'
+                            return f'menuitemradio "{name}" [ref={ref}]'
+                        return "\n".join([
+                            header,
+                            item("Low", "e31"),
+                            item("Medium", "e32"),
+                            item("High", "e33"),
+                        ])
+                    return header
+                return ""
+
+        # 1. Switches Low -> High
+        tb = ThinkingBrowser(has_menu=True, selected="Low")
+        label = bridge._select_thinking_level(tb, "high")
+        self.assertEqual(tb.selected, "High")
+        self.assertEqual(label, "Gemini Neon High")
+        self.assertIn(("click", "@e20"), tb.commands)
+        self.assertIn(("click", "@e33"), tb.commands)
+
+        # 2. Already on Medium -> does not click radio again, presses Escape cleanly
+        tb2 = ThinkingBrowser(has_menu=True, selected="Medium")
+        label2 = bridge._select_thinking_level(tb2, "medium")
+        self.assertEqual(label2, "Gemini Neon Medium")
+        self.assertNotIn(("click", "@e32"), tb2.commands)
+        self.assertIn(("press", "Escape"), tb2.commands)
+
+        # 3. Account/mode without Thinking level menu -> returns None without raising
+        tb3 = ThinkingBrowser(has_menu=False, selected="Low")
+        label3 = bridge._select_thinking_level(tb3, "high")
+        self.assertIsNone(label3)
+        self.assertIn(("press", "Escape"), tb3.commands)
+
 
 if __name__ == "__main__":
     unittest.main()

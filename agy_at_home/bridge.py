@@ -92,6 +92,12 @@ MODELS = {
     "code": "Code & complex work",
     "auto": "Auto",
 }
+THINKING_LEVELS = {
+    "low": "Low",
+    "medium": "Medium",
+    "high": "High",
+}
+_NEON_EFFORTS = {f"neon-{k}": k for k in THINKING_LEVELS}
 _MODEL_ALIASES = {"neon": "deep", "hydrogen": "fast"}
 _CANONICAL_ALIASES = {v: k for k, v in _MODEL_ALIASES.items()}
 
@@ -922,6 +928,76 @@ def _select_mode(br: Browser, want: str, alias: str | None = None) -> tuple[bool
     return _mode_matches(picked, want, alias), picked or current, False
 
 
+def _select_thinking_level(br: Browser, level: str) -> str | None:
+    """Select Low/Medium/High in Gemini's Thinking level submenu.
+
+    Returns the updated mode picker label if changed/verified, or None when the
+    current model/account does not expose a Thinking level submenu.
+    """
+    display = THINKING_LEVELS.get((level or "").strip().lower())
+    if not display:
+        return None
+    picker_btn = br.try_ref(r'button "(?:Open mode picker|Selected model:)', tries=2, delay=0.3)
+    if not picker_btn:
+        log("thinking: mode picker not found; leaving default")
+        return None
+
+    br.run("click", picker_btn)
+    thinking_item = None
+    for attempt in range(4):
+        br.run("wait", "400" if attempt == 0 else "250")
+        menu_snap = br.run("snapshot", "-i")
+        thinking_item = re.search(r'menuitem "Thinking level[^"]*"[^\n]*?\bref=(e\d+)', menu_snap, re.I)
+        if thinking_item or re.search(r"\bmenuitemradio\b", menu_snap):
+            break
+    if not thinking_item:
+        br.run("press", "Escape", check=False)
+        br.run("wait", "200", check=False)
+        log(f"thinking: Thinking level menu not available for current mode (requested {display})")
+        return None
+
+    br.run("click", "@" + thinking_item.group(1))
+    radio_match = None
+    radio_line = ""
+    for attempt in range(4):
+        br.run("wait", "400" if attempt == 0 else "250")
+        sub_snap = br.run("snapshot", "-i")
+        for line in sub_snap.splitlines():
+            m = re.search(rf'menuitemradio "(?:Selected )?{re.escape(display)}\b[^"]*"[^\n]*?\bref=(e\d+)', line, re.I)
+            if m:
+                radio_match = m
+                radio_line = line
+                break
+        if radio_match:
+            break
+
+    if not radio_match:
+        for _ in range(2):
+            br.run("press", "Escape", check=False)
+        log(f"thinking: option {display!r} not found in Thinking level submenu")
+        return None
+
+    already_selected = bool(re.search(r'menuitemradio "Selected |\[checked\]', radio_line, re.I))
+    if already_selected:
+        for _ in range(2):
+            br.run("press", "Escape", check=False)
+        br.run("wait", "200", check=False)
+        log(f"thinking: {display} (already selected)")
+    else:
+        br.run("click", "@" + radio_match.group(1))
+        br.run("wait", "600")
+        # Close menu if Gemini kept the parent menu open after picking a submenu radio item.
+        after_snap = br.run("snapshot", "-i", check=False)
+        if re.search(r"\bmenuitem(?:radio)?\b", after_snap):
+            for _ in range(2):
+                br.run("press", "Escape", check=False)
+            br.run("wait", "200", check=False)
+        log(f"thinking: {display}")
+
+    final_label = _read_picker_mode(br.run("snapshot", "-i", check=False))
+    return final_label or None
+
+
 def extract_limit_message(*texts: str, reply: str = "") -> str | None:
     """Return Gemini's own limit sentence(s) from banners/toasts (`texts`) or a short `reply`, or None."""
     if reply and len(reply) < 400 and REPLY_LIMIT.search(reply):
@@ -1382,8 +1458,12 @@ def _takes_front_tab(fn):
 
 @_takes_front_tab
 def start_chat(br: Browser, project: Path, qid: str, question: str, window: int, model: str | None,
-               task: bool = False, account: str = ACCOUNT, connector: str | None = None) -> str:
+               task: bool = False, account: str = ACCOUNT, connector: str | None = None,
+               thinking: str | None = None) -> str:
     connector = connector or CONNECTOR
+    if model in _NEON_EFFORTS:
+        thinking = thinking or _NEON_EFFORTS[model]
+        model = "deep"
     ensure_browser()
     br.close_tabs()                                # the previous session's tab, if any
     br.open_tab(chat_url(account))
@@ -1412,6 +1492,10 @@ def start_chat(br: Browser, project: Path, qid: str, question: str, window: int,
             )
         log(f"model: {current}")
         _PICKED_LABEL = current
+    if thinking:
+        updated_label = _select_thinking_level(br, thinking)
+        if updated_label:
+            _PICKED_LABEL = updated_label
     if task:   # Task mode (the Chat/Task switch under the prompt box)
         task_btn = find_task_toggle(br, shown_email or account)
         if task_btn:
@@ -1526,9 +1610,12 @@ def _main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("question", nargs="*")
     ap.add_argument("-C", "--project", default=".", help="project folder (default: current directory)")
-    ap.add_argument("--model", choices=["best", *MODELS, *_MODEL_ALIASES], metavar="best|deep|fast|code|auto",
+    ap.add_argument("--model", choices=["best", *MODELS, *_NEON_EFFORTS, *_MODEL_ALIASES],
+                    metavar="best|deep|fast|code|auto",
                     help="model for a new chat: best (Deeper analysis on a paid plan, Auto otherwise), deep, fast, code, "
                          "or auto (default: whatever the UI has selected)")
+    ap.add_argument("--thinking", choices=list(THINKING_LEVELS), default=None,
+                    help="thinking level for models that support it: low, medium, or high")
     ap.add_argument("--new", action="store_true", help="always start a new chat")
     ap.add_argument("--inbox-only", action="store_true",
                     help="never touch the browser: queue for the open session, fail (exit 4) if there is none")
@@ -1576,9 +1663,12 @@ def _main(argv: list[str] | None = None) -> int:
     br = Browser(project)
     t0 = time.time()
 
+    effective_thinking = a.thinking or _NEON_EFFORTS.get(a.model or "")
+
     def new_session(st: dict, qid: str) -> None:
         st["session"] = {"id": secrets.token_hex(4), "started": time.time(),
-                         "deadline": time.time() + a.window * 60, "heartbeat": 0}
+                         "deadline": time.time() + a.window * 60, "heartbeat": 0,
+                         "thinking": effective_thinking}
         st.setdefault("delivered", []).append(qid)
 
     with locked(project):
@@ -1587,7 +1677,12 @@ def _main(argv: list[str] | None = None) -> int:
         qid = f"q{max(nums + [st.get('next', 1) - 1]) + 1}"
         st["next"] = int(qid[1:]) + 1
         write_in(project, f"{STATE_FOLDER}/questions/{qid}.md", question + "\n")
-        fresh = a.new or not alive(st.get("session"), time.time())
+        thinking_changed = bool(
+            effective_thinking
+            and not a.inbox_only
+            and (st.get("session") or {}).get("thinking") != effective_thinking
+        )
+        fresh = a.new or thinking_changed or not alive(st.get("session"), time.time())
         if fresh and a.inbox_only:
             unlink_in(project, f"{STATE_FOLDER}/questions/{qid}.md")
             st["next"] = int(qid[1:])
@@ -1605,7 +1700,8 @@ def _main(argv: list[str] | None = None) -> int:
         return 0
     if fresh:
         log(f"{qid}: opening a new chat for {project}")
-        url = start_chat(br, project, qid, question, a.window, a.model, a.task, a.account)
+        url = start_chat(br, project, qid, question, a.window, a.model, a.task, a.account,
+                         thinking=effective_thinking)
         with locked(project):
             st = load(project)
             st["session"]["chat"] = url
@@ -1685,7 +1781,8 @@ def _main(argv: list[str] | None = None) -> int:
                         new_session(st, qid)
                         save(project, st)
                     log(f"{qid}: the session has ended; opening a new chat")
-                    url = start_chat(br, project, qid, question, a.window, a.model, a.task, a.account)
+                    url = start_chat(br, project, qid, question, a.window, a.model, a.task, a.account,
+                                     thinking=effective_thinking)
                     with locked(project):
                         st = load(project)
                         st["session"]["chat"] = url

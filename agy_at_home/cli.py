@@ -99,6 +99,8 @@ def _cmd_ask(argv: list[str]) -> int:
     p.add_argument("-C", dest="cwd", default=".", help="project folder (default: current directory)")
     p.add_argument("-m", "--model", choices=config.VALID_MODELS, default=None,
                    help=f"model to use (default: {config.DEFAULT_MODEL}, or the continued session's model)")
+    p.add_argument("--thinking", choices=config.VALID_THINKING, default=None,
+                   help="thinking level for models that support it (low, medium, high)")
     p.add_argument("-c", "--continue", dest="cont", action="store_true",
                    help="continue the last ask session for this folder")
     p.add_argument("--chat", action="store_true", help="turn off Task mode")
@@ -148,9 +150,18 @@ def _cmd_ask(argv: list[str]) -> int:
             session = runner.Session.load(prev_sid, cwd)
     if session is None:
         sid = "agyh-" + uuid.uuid4().hex[:12]
-        session = runner.Session(id=sid, cwd=cwd, model=args.model or config.DEFAULT_MODEL, started=False)
-    elif args.model is not None:
-        session.model = args.model
+        session = runner.Session(
+            id=sid,
+            cwd=cwd,
+            model=args.model or config.DEFAULT_MODEL,
+            thinking=args.thinking,
+            started=False,
+        )
+    else:
+        if args.model is not None:
+            session.model = args.model
+        if args.thinking is not None:
+            session.thinking = args.thinking
 
     session.task = not args.chat
     session.window = args.window
@@ -227,6 +238,7 @@ def _cmd_openai_proxy(argv: list[str]) -> int:
     p.add_argument("--port", type=int, default=openai_proxy.DEFAULT_PORT)
     p.add_argument("-C", "--cwd", default="")
     p.add_argument("-m", "--model", default=config.current_default_model())
+    p.add_argument("--thinking", choices=config.VALID_THINKING, default=None)
     p.add_argument("--chat", action="store_true")
     p.add_argument("--window", default=None)
     p.add_argument("--timeout", default=None)
@@ -243,6 +255,7 @@ def _cmd_openai_proxy(argv: list[str]) -> int:
         port=args.port,
         cwd=args.cwd,
         default_model=args.model,
+        default_thinking=args.thinking,
         task=not args.chat,
         window=args.window,
         timeout=args.timeout,

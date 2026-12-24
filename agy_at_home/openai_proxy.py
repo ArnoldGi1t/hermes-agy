@@ -40,6 +40,7 @@ class ProxyConfig:
     port: int = DEFAULT_PORT
     cwd: str = ""
     default_model: str = "best"
+    default_thinking: str | None = None
     task: bool = True
     window: str | None = None
     timeout: str | None = None
@@ -67,18 +68,64 @@ class _ProxySink(Sink):
         self.partial = partial
 
 
-def resolve_model(requested: str | None, default_model: str = "best") -> str:
-    """Map an OpenAI model name to a valid AGY at Home model preset."""
-    raw = (requested or "").strip()
-    lower = raw.lower()
+_MODEL_ALIASES = {"neon": "deep", "hydrogen": "fast"}
+
+
+def _split_model_spec(requested: str | None) -> tuple[str, str | None]:
+    """Split a model name into (base_model, suffix_thinking) after stripping known prefixes."""
+    lower = (requested or "").strip().lower()
     for prefix in _MODEL_PREFIXES:
         if lower.startswith(prefix):
             lower = lower[len(prefix):]
             break
-    if lower in config.VALID_MODELS:
-        return lower
+    if not lower:
+        return "", None
+    if ":" in lower:
+        base, suffix = lower.rsplit(":", 1)
+        level = config.normalize_thinking(suffix)
+        if level:
+            return base, level
+    for sep in ("-", "_"):
+        if sep in lower:
+            base, suffix = lower.rsplit(sep, 1)
+            level = config.normalize_thinking(suffix)
+            if level and (base in config.VALID_MODELS or base in _MODEL_ALIASES):
+                return base, level
+    return lower, None
+
+
+def resolve_model(requested: str | None, default_model: str = "best") -> str:
+    """Map an OpenAI model name to a valid AGY at Home model preset."""
+    base, _ = _split_model_spec(requested)
+    base = _MODEL_ALIASES.get(base, base)
+    if base in config.VALID_MODELS:
+        return base
     fallback = (default_model or config.current_default_model() or "best").strip().lower()
     return fallback if fallback in config.VALID_MODELS else "best"
+
+
+def resolve_thinking(
+    req: dict[str, Any],
+    requested_model: str | None = None,
+    default_thinking: str | None = None,
+) -> str | None:
+    """Resolve thinking level (low|medium|high) from an OpenAI chat completion request.
+
+    Checks `reasoning_effort`, nested `reasoning.effort`, model suffixes/aliases
+    (e.g. `neon-high`, `deep:medium`), and finally the proxy/config default.
+    """
+    level = config.normalize_thinking(req.get("reasoning_effort"))
+    if level:
+        return level
+    reasoning = req.get("reasoning")
+    if isinstance(reasoning, dict):
+        level = config.normalize_thinking(reasoning.get("effort"))
+        if level:
+            return level
+    _, model_level = _split_model_spec(requested_model)
+    if model_level:
+        return model_level
+    return config.normalize_thinking(default_thinking) or config.current_default_thinking()
 
 
 def content_to_text(content: Any) -> str:
@@ -227,6 +274,7 @@ def _default_workspace(configured_cwd: str) -> str:
 
 def _models_payload() -> dict[str, Any]:
     now = int(time.time())
+    model_ids = [*config.VALID_MODELS, *(f"neon-{lvl}" for lvl in config.VALID_THINKING)]
     return {
         "object": "list",
         "data": [
@@ -236,7 +284,7 @@ def _models_payload() -> dict[str, Any]:
                 "created": now,
                 "owned_by": "agy-at-home",
             }
-            for m in config.VALID_MODELS
+            for m in model_ids
         ],
     }
 
@@ -348,6 +396,7 @@ def create_server(proxy_cfg: ProxyConfig) -> ThreadingHTTPServer:
                     "host": proxy_cfg.host,
                     "port": proxy_cfg.port,
                     "default_model": proxy_cfg.default_model,
+                    "default_thinking": proxy_cfg.default_thinking,
                     "cwd": workspace,
                 })
                 return
@@ -386,6 +435,7 @@ def create_server(proxy_cfg: ProxyConfig) -> ThreadingHTTPServer:
 
             stream = bool(req.get("stream", False))
             model = resolve_model(req.get("model"), proxy_cfg.default_model)
+            thinking = resolve_thinking(req, req.get("model"), proxy_cfg.default_thinking)
             completion_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
 
             if _is_session_title_request(req):
@@ -404,9 +454,9 @@ def create_server(proxy_cfg: ProxyConfig) -> ThreadingHTTPServer:
             lock = cwd_locks.get(workspace)
 
             if stream:
-                self._handle_stream(completion_id, sid, model, messages, lock)
+                self._handle_stream(completion_id, sid, model, thinking, messages, lock)
             else:
-                self._handle_sync(completion_id, sid, model, messages, lock)
+                self._handle_sync(completion_id, sid, model, thinking, messages, lock)
 
         def _send_stream_text(self, completion_id: str, model: str, text: str) -> None:
             try:
@@ -428,6 +478,7 @@ def create_server(proxy_cfg: ProxyConfig) -> ThreadingHTTPServer:
             self,
             sid: str,
             model: str,
+            thinking: str | None,
             messages: list[dict[str, Any]],
             lock: threading.Lock,
             keepalive_cb: Callable[[], None] | None = None,
@@ -436,6 +487,7 @@ def create_server(proxy_cfg: ProxyConfig) -> ThreadingHTTPServer:
                 if Session.exists(sid):
                     session = Session.load(sid, cwd=workspace)
                     session.model = model
+                    session.thinking = thinking
                     session.task = proxy_cfg.task
                     session.window = proxy_cfg.window
                     session.timeout = proxy_cfg.timeout
@@ -445,6 +497,7 @@ def create_server(proxy_cfg: ProxyConfig) -> ThreadingHTTPServer:
                         id=sid,
                         cwd=workspace,
                         model=model,
+                        thinking=thinking,
                         task=proxy_cfg.task,
                         window=proxy_cfg.window,
                         timeout=proxy_cfg.timeout,
@@ -459,7 +512,7 @@ def create_server(proxy_cfg: ProxyConfig) -> ThreadingHTTPServer:
                     return "end_turn", sink
 
                 sink = _ProxySink()
-                _log(f"turn start sid={sid} model={model} continuing={session.started}")
+                _log(f"turn start sid={sid} model={model} thinking={thinking or 'default'} continuing={session.started}")
                 status = asyncio.run(
                     _run_with_keepalive(
                         session,
@@ -477,10 +530,11 @@ def create_server(proxy_cfg: ProxyConfig) -> ThreadingHTTPServer:
             completion_id: str,
             sid: str,
             model: str,
+            thinking: str | None,
             messages: list[dict[str, Any]],
             lock: threading.Lock,
         ) -> None:
-            status, sink = self._execute_turn(sid, model, messages, lock)
+            status, sink = self._execute_turn(sid, model, thinking, messages, lock)
             if status == "cancelled":
                 self._send_error_json(499, "Turn cancelled", err_type="cancelled")
                 return
@@ -497,6 +551,7 @@ def create_server(proxy_cfg: ProxyConfig) -> ThreadingHTTPServer:
             completion_id: str,
             sid: str,
             model: str,
+            thinking: str | None,
             messages: list[dict[str, Any]],
             lock: threading.Lock,
         ) -> None:
@@ -518,7 +573,7 @@ def create_server(proxy_cfg: ProxyConfig) -> ThreadingHTTPServer:
 
             try:
                 _write(_sse_chunk(completion_id, model, {"role": "assistant", "content": ""}, None))
-                status, sink = self._execute_turn(sid, model, messages, lock, keepalive_cb=_keepalive)
+                status, sink = self._execute_turn(sid, model, thinking, messages, lock, keepalive_cb=_keepalive)
                 if status == "cancelled":
                     return
                 if sink.failed_code is not None:

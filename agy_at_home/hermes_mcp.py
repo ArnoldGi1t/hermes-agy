@@ -48,6 +48,11 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "default": "best",
                     "description": "Model preset: best, deep, code, fast, or auto (default: best).",
                 },
+                "thinking": {
+                    "type": "string",
+                    "enum": list(config.VALID_THINKING),
+                    "description": "Optional thinking level for models that support it: low, medium, or high.",
+                },
                 "session_id": {
                     "type": "string",
                     "description": "Optional existing session_id to continue a previous conversation.",
@@ -234,6 +239,7 @@ class Job:
             "job_id": self.job_id,
             "cwd": self.cwd,
             "model": self.session.model,
+            "thinking": self.session.thinking,
             "answer": self.answer,
             "chat_url": self.chat_url or self.session.chat,
             "progress_tail": list(self.progress_tail),
@@ -321,6 +327,17 @@ class HermesMCPServer:
         else:
             model = model.strip().lower()
 
+        raw_thinking = args.get("thinking")
+        thinking: str | None = None
+        if raw_thinking is not None:
+            thinking = config.normalize_thinking(raw_thinking) if isinstance(raw_thinking, str) else None
+            if thinking is None:
+                return {
+                    "status": "failed",
+                    "error": "invalid_thinking",
+                    "message": f"thinking must be one of: {', '.join(config.VALID_THINKING)}",
+                }, True
+
         task_flag = args.get("task", True)
         if not isinstance(task_flag, bool):
             return {"status": "failed", "error": "invalid_task", "message": "task must be a boolean"}, True
@@ -342,11 +359,13 @@ class HermesMCPServer:
                 session = Session.load(sid, resolved_cwd)
                 if args.get("model") is not None:
                     session.model = model
+                if raw_thinking is not None:
+                    session.thinking = thinking
             else:
-                session = Session(id=sid, cwd=resolved_cwd, model=model, started=False)
+                session = Session(id=sid, cwd=resolved_cwd, model=model, thinking=thinking, started=False)
         else:
             sid = "agyh-" + uuid.uuid4().hex[:12]
-            session = Session(id=sid, cwd=resolved_cwd, model=model, started=False)
+            session = Session(id=sid, cwd=resolved_cwd, model=model, thinking=thinking, started=False)
         session.task = task_flag
 
         # Enforce one active run per folder (cwd).

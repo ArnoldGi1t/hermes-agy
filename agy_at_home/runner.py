@@ -22,7 +22,7 @@ EXIT_HINTS = {
     7: "usage limit reached",
     8: "MCP server or tunnel is down",
 }
-SAVED = ("cwd", "model", "started", "chat", "qids")
+SAVED = ("cwd", "model", "thinking", "started", "chat", "qids")
 HISTORY_KEEP = 6
 SCOPE_NOTE = (
     "(Follow this question's own instructions about changing files; they replace any "
@@ -96,6 +96,7 @@ class Session:
         chat: str | None = None,
         qids: list[str] | None = None,
         *,
+        thinking: str | None = None,
         task: bool = True,
         window: str | None = None,
         timeout: str | None = None,
@@ -106,6 +107,7 @@ class Session:
         self.id = id
         self.cwd = normalize_cwd(cwd) or os.getcwd()
         self.model = model or config.DEFAULT_MODEL
+        self.thinking = config.normalize_thinking(thinking)
         self.started = started
         self.chat = chat
         self.qids: list[str] = list(qids or [])
@@ -139,6 +141,7 @@ class Session:
             id=sid,
             cwd=resolved_cwd,
             model=data.get("model") or config.current_default_model(),
+            thinking=data.get("thinking"),
             started=bool(data.get("started", False)),
             chat=data.get("chat"),
             qids=data.get("qids") or [],
@@ -331,6 +334,9 @@ async def run_turn(session: Session, text: str, sink: Sink) -> str:
     timeout = str(session.timeout) if session.timeout is not None else config.TIMEOUT
 
     argv = [*config.BRIDGE_CMD, "-C", session.cwd, "--model", session.model]
+    thinking = session.thinking or config.current_default_thinking()
+    if thinking:
+        argv.extend(["--thinking", thinking])
     if session.task:
         argv.append("--task")
     argv.extend(["--window", window, "--timeout", timeout])

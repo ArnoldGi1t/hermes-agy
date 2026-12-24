@@ -16,6 +16,9 @@ _normalize_cwd = normalize_cwd
 
 MODELS = [
     {"modelId": "best", "name": "Best available (Neon on a paid plan, Auto otherwise)"},
+    {"modelId": "neon-low", "name": "Neon (Low thinking)"},
+    {"modelId": "neon-medium", "name": "Neon (Medium thinking)"},
+    {"modelId": "neon-high", "name": "Neon (High thinking)"},
     {"modelId": "deep", "name": "Deeper analysis"},
     {"modelId": "code", "name": "Code & complex work"},
     {"modelId": "fast", "name": "Fast"},

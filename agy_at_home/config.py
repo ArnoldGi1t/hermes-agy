@@ -58,9 +58,30 @@ WINDOW = os.environ.get("AGY_AT_HOME_WINDOW", "0")
 # "best": Neon (Deeper analysis) when the signed-in account has a paid plan, Auto when it doesn't.
 # The bridge checks this at the start of every chat, so switching Google accounts just works.
 VALID_MODELS = ("best", "deep", "fast", "auto", "code")
+VALID_THINKING = ("low", "medium", "high")
+_THINKING_ALIASES = {
+    "none": "low",
+    "minimal": "low",
+    "low": "low",
+    "med": "medium",
+    "medium": "medium",
+    "high": "high",
+    "xhigh": "high",
+    "max": "high",
+}
 FALLBACK_MODEL = "best"
 _raw_model = os.environ.get("AGY_AT_HOME_MODEL", FALLBACK_MODEL).strip().lower()
 DEFAULT_MODEL = _raw_model if _raw_model in VALID_MODELS else FALLBACK_MODEL
+
+
+def normalize_thinking(value: str | None) -> str | None:
+    """Normalize a thinking/reasoning effort value to low|medium|high, or None if unset/unknown."""
+    if not isinstance(value, str):
+        return None
+    return _THINKING_ALIASES.get(value.strip().lower())
+
+
+DEFAULT_THINKING = normalize_thinking(os.environ.get("AGY_AT_HOME_THINKING")) or ""
 CDP_PORT = os.environ.get("AGY_AT_HOME_CDP_PORT", "9226")
 AGENT_BROWSER = shlex.split(os.environ.get("AGY_AT_HOME_AGENT_BROWSER", "agent-browser"))
 
@@ -138,6 +159,9 @@ def set_config_value(key: str, value: str, path: Path | None = None, update_env:
         if key == "AGY_AT_HOME_MODEL" and value in VALID_MODELS:
             global DEFAULT_MODEL
             DEFAULT_MODEL = value
+        elif key == "AGY_AT_HOME_THINKING":
+            global DEFAULT_THINKING
+            DEFAULT_THINKING = normalize_thinking(value) or ""
     return target
 
 
@@ -166,6 +190,9 @@ def unset_config_value(key: str, path: Path | None = None, update_env: bool = Tr
         if key == "AGY_AT_HOME_MODEL":
             global DEFAULT_MODEL
             DEFAULT_MODEL = FALLBACK_MODEL
+        elif key == "AGY_AT_HOME_THINKING":
+            global DEFAULT_THINKING
+            DEFAULT_THINKING = ""
     return removed
 
 
@@ -190,6 +217,11 @@ def current_default_model() -> str:
     return raw if raw in VALID_MODELS else FALLBACK_MODEL
 
 
+def current_default_thinking() -> str | None:
+    """The default thinking level from the config file or env, or None if unset."""
+    return normalize_thinking(child_env().get("AGY_AT_HOME_THINKING"))
+
+
 DOCUMENTED_KEYS: tuple[tuple[str, str], ...] = (
     ("AGY_AT_HOME_PATH", ""),
     ("AGY_AT_HOME_SERVER_UNIT", "agy-at-home-server"),
@@ -211,6 +243,7 @@ DOCUMENTED_KEYS: tuple[tuple[str, str], ...] = (
     ("AGY_AT_HOME_STRIP_PROXY", ""),
     ("AGY_AT_HOME_SKIP_SERVER_CHECK", ""),
     ("AGY_AT_HOME_MODEL", "best"),
+    ("AGY_AT_HOME_THINKING", ""),
     ("AGY_AT_HOME_TIMEOUT", "3600"),
     ("AGY_AT_HOME_WINDOW", "0"),
     ("AGY_AT_HOME_PAGE_WAIT", "60"),
