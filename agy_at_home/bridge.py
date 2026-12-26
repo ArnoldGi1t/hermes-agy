@@ -876,23 +876,40 @@ def _dismiss_upgrade_modal(br: Browser, not_now_ref: str | None = None) -> None:
     br.run("wait", "400", check=False)
 
 
+def _find_in_snap(snap: str, pattern: str) -> str | None:
+    m = re.search(pattern + r'[^\n]*?\bref=(e\d+)', snap)
+    return "@" + m.group(1) if m else None
+
+
+def _ref_with_snap(br: Browser, pattern: str, tries: int = 10, delay: float = 0.5) -> tuple[str, str]:
+    for i in range(tries):
+        snap = br.run("snapshot", "-i")
+        ref = _find_in_snap(snap, pattern)
+        if ref:
+            return ref, snap
+        if i + 1 < tries:
+            time.sleep(delay)
+    raise RuntimeError(f"couldn't find {pattern!r} on the page")
+
+
 def _select_mode(br: Browser, want: str, alias: str | None = None) -> tuple[bool, str, bool]:
     """Select `want` in the mode picker. Returns (matched, final_mode, asked_upgrade)."""
-    br.ref(r'button "(?:Open mode picker|Selected model:)')
-    snap = br.run("snapshot", "-i")
+    picker_pat = r'button "(?:Open mode picker|Selected model:)'
+    picker_ref, snap = _ref_with_snap(br, picker_pat, tries=10, delay=0.5)
+    br._last_snap = snap
     current = _read_picker_mode(snap)
     if _mode_matches(current, want, alias):
         return True, current, False
 
-    br.run("click", br.ref(r'button "(?:Open mode picker|Selected model:)'))
+    br.run("click", picker_ref)
     # The picker button shows the model's name once a mode is picked on paid accounts ("Gemini Neon"),
     # and the menu item carries it after the mode label ("Deeper analysis 4 Neon"): accept either.
+    menu_pat = re.compile(rf'menuitemradio "(?:Selected )?{re.escape(want)}\b([^"]*)"[^\n]*?\bref=(e\d+)', re.I)
     item = None
-    for attempt in range(4):
-        br.run("wait", "600" if attempt == 0 else "300")
+    for _ in range(6):
+        time.sleep(0.15)
         menu_snap = br.run("snapshot", "-i")
-        item = re.search(rf'menuitemradio "(?:Selected )?{re.escape(want)}\b([^"]*)"[^\n]*?\bref=(e\d+)',
-                         menu_snap, re.I)
+        item = menu_pat.search(menu_snap)
         if item or re.search(r"\bmenuitemradio\b", menu_snap):
             break
     codename = item.group(1).split()[-1] if item and item.group(1).split() else None
@@ -906,23 +923,27 @@ def _select_mode(br: Browser, want: str, alias: str | None = None) -> tuple[bool
     except RuntimeError:
         br.run("press", "Escape", check=False)
         return False, current, False
-    br.run("wait", "600")
 
-    for i in range(8):
+    time.sleep(0.15)
+    for i in range(10):
         snap = br.run("snapshot", "-i")
+        br._last_snap = snap
+        menu_open = bool(re.search(r"\bmenuitemradio\b", snap))
+        picked = _read_picker_mode(snap)
+        snap_upgrade, _ = _detect_upgrade_modal(snap, None)
+        # The label updates a moment after the menu closes: return right away once it matches.
+        if not snap_upgrade and not menu_open and picked and _mode_matches(picked, want, alias):
+            return True, picked, False
         dlg = _visible_dialog(br)
         is_upgrade, not_now_ref = _detect_upgrade_modal(snap, dlg)
         if is_upgrade:
             _dismiss_upgrade_modal(br, not_now_ref)
-            after = _read_picker_mode(br.run("snapshot", "-i", check=False))
+            after_snap = br.run("snapshot", "-i", check=False)
+            br._last_snap = after_snap
+            after = _read_picker_mode(after_snap)
             return False, after or current, True
-        menu_open = bool(re.search(r"\bmenuitemradio\b", snap))
-        picked = _read_picker_mode(snap)
-        # The label updates a moment after the menu closes: keep polling until it matches.
-        if not menu_open and picked and _mode_matches(picked, want, alias):
-            return True, picked, False
-        if i < 7:
-            time.sleep(0.5)
+        if i < 9:
+            time.sleep(0.25)
 
     picked = _read_picker_mode(snap)
     return _mode_matches(picked, want, alias), picked or current, False
@@ -1049,15 +1070,15 @@ def check_account(br: Browser, account: str) -> str:
     js = ('[...document.querySelectorAll("a[aria-label^=\\"Google Account\\"]")]'
           '.map(a=>a.getAttribute("aria-label")).join(" ")')
     shown = ""
-    for i in range(10):        # the account chip renders a moment after the editor
+    for i in range(40):        # the account chip renders a moment after the editor
         shown = br.eval(js) or ""
         if shown:
             break
-        if i >= 2 and br.eval(_SIGNED_OUT_JS):
+        if i >= 8 and i % 4 == 0 and br.eval(_SIGNED_OUT_JS):
             raise SignedOutError(
                 "No Google account is signed in to the bridge browser. Run `agy-at-home browser open`, "
                 "sign in at gemini.google.com, then try again.")
-        time.sleep(1)
+        time.sleep(0.25)
     email_m = re.search(r"[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}", shown)
     shown_email = email_m.group(0) if email_m else shown.strip()
     if not account:
@@ -1213,8 +1234,11 @@ def _insert_prompt(br: Browser, project: Path, qid: str, question: str, window: 
     # submitting the prompt cut off at the first line. Dispatch a plain-text paste event instead.
     pasted = br.eval(paste_js) is True
     if pasted:
-        br.run("wait", "400")
+        time.sleep(0.05)
         started, ended = _check_prompt_landed(br, text, qid)
+        if not started and not ended:
+            time.sleep(0.25)
+            started, ended = _check_prompt_landed(br, text, qid)
         if started and ended:
             return
         if started or ended:
@@ -1225,8 +1249,11 @@ def _insert_prompt(br: Browser, project: Path, qid: str, question: str, window: 
     if len(exec_js.encode("utf-8")) <= _MAX_PASTE_JS_BYTES:
         inserted = br.eval(exec_js) is True
         if inserted:
-            br.run("wait", "300")
+            time.sleep(0.05)
         started, ended = _check_prompt_landed(br, text, qid)
+        if inserted and not started and not ended:
+            time.sleep(0.25)
+            started, ended = _check_prompt_landed(br, text, qid)
         if started and ended:
             return
         if started or ended:
@@ -1274,15 +1301,17 @@ def _open_connector_menu(
     *,
     required: bool = True,
     tries: int = 6,
-    delay: float = 0.5,
+    delay: float = 0.25,
+    clear_first: bool = True,
 ) -> tuple[str | None, list[str], str]:
     """Type @<connector> into the prompt box and poll the mention menu, retrying once if empty."""
     connector_typed = "@" + (connector.split()[0] if connector.split() else connector)
     br.run("click", box)
-    br.run("press", "Control+a")
-    br.run("press", "Backspace")
+    if clear_first:
+        br.run("press", "Control+a")
+        br.run("press", "Backspace")
     br.run("type", box, connector_typed)
-    br.run("wait", "1500")
+    time.sleep(0.25)
     conn_ref, seen_items = _find_connector_item(br, connector, tries=tries, delay=delay)
     if not conn_ref and not seen_items:
         # On a fresh tab, the first @ typing can happen before the mention menu finishes initializing; retry once.
@@ -1295,7 +1324,7 @@ def _open_connector_menu(
         br.run("press", "Backspace")
         br.run("type", box, connector_typed)
         br.run("wait", "2000")
-        conn_ref, seen_items = _find_connector_item(br, connector, tries=6, delay=0.8)
+        conn_ref, seen_items = _find_connector_item(br, connector, tries=6, delay=0.5)
     return conn_ref, seen_items, box
 
 
@@ -1379,15 +1408,23 @@ def known_plan(account: str) -> str | None:
     return plan if plan in ("paid", "free") else None
 
 
-def find_task_toggle(br: Browser, account: str = "", wait_s: int | None = None) -> str | None:
+def find_task_toggle(br: Browser, account: str = "", wait_s: int | None = None,
+                     initial_snap: str | None = None) -> str | None:
     """The ref of the Chat/Task switch's "Task" button, or None if it never shows up.
     Looks for up to `wait_s` seconds (default: AGY_AT_HOME_TASK_WAIT, or a few seconds for an
     account already seen without Task mode) and remembers the answer per account."""
     known = _task_mode_known(account)
+    if initial_snap:
+        ref = _find_in_snap(initial_snap, r'(?:button|tab) "Task"')
+        if ref:
+            if known is not True:
+                _remember_task_mode(account, True)
+            return ref
     if wait_s is None:
         wait_s = TASK_TOGGLE_KNOWN_ABSENT_WAIT if known is False else TASK_TOGGLE_WAIT
-    tries = max(1, int(wait_s))         # one look a second
-    ref = br.try_ref(r'(?:button|tab) "Task"', tries=tries, delay=1.0)
+    tries = max(1, int(wait_s))
+    delay = 0.35 if known is False else 0.5
+    ref = br.try_ref(r'(?:button|tab) "Task"', tries=tries, delay=delay)
     if ref:
         if known is not True:
             _remember_task_mode(account, True)
@@ -1492,11 +1529,13 @@ def start_chat(br: Browser, project: Path, qid: str, question: str, window: int,
             )
         log(f"model: {current}")
         _PICKED_LABEL = current
+    last_snap = getattr(br, "_last_snap", None)
     in_task_mode = False
     if task:   # Task mode (the Chat/Task switch under the prompt box)
-        task_btn = find_task_toggle(br, shown_email or account)
+        task_btn = find_task_toggle(br, shown_email or account, initial_snap=last_snap)
         if task_btn:
             br.run("click", task_btn)
+            last_snap = None   # Task mode updates the prompt box ref/label
             # The editor cycles the placeholder ("Describe task" / "Try @ for more"), so prefer the toggle state
             br.wait_fn(
                 '[...document.querySelectorAll("button[aria-pressed=true],[role=tab][aria-selected=true]")].some(b => b.innerText.trim() === "Task") || '
@@ -1515,6 +1554,7 @@ def start_chat(br: Browser, project: Path, qid: str, question: str, window: int,
             log(f"thinking: skipped ({thinking}) — Gemini Task mode always uses standard thinking")
         else:
             updated_label = _select_thinking_level(br, thinking)
+            last_snap = None   # Thinking level submenu interaction invalidates prior refs
             if updated_label:
                 _PICKED_LABEL = updated_label
     dlg = _visible_dialog(br)
@@ -1523,8 +1563,8 @@ def start_chat(br: Browser, project: Path, qid: str, question: str, window: int,
         body = " ".join((dlg.get("text") or "").split())[:300]
         detail = f"{heading}: {body}" if heading and not body.startswith(heading) else (body or heading or "unknown dialog")
         raise RuntimeError(f"A dialog is covering the Gemini page: {detail}")
-    box = br.ref(_PROMPT_BOX_PATTERN)
-    conn_ref, seen_items, box = _open_connector_menu(br, box, connector, required=True)
+    box = (_find_in_snap(last_snap, _PROMPT_BOX_PATTERN) if last_snap else None) or br.ref(_PROMPT_BOX_PATTERN)
+    conn_ref, seen_items, box = _open_connector_menu(br, box, connector, required=True, clear_first=False)
     if not conn_ref:
         msg = (
             f'No connector named "{connector}" in this account\'s Gemini. '
@@ -1717,17 +1757,16 @@ def _main(argv: list[str] | None = None) -> int:
 
     answer = d / "answers" / f"{qid}.md"   # for messages; read and written via answer_rel
     answer_rel = f"{STATE_FOLDER}/answers/{qid}.md"
-    last_size, last_check, restarted, idle_checks = -1, 0.0, False, 0
+    last_check, restarted, idle_checks = 0.0, False, 0
     while time.time() - t0 < a.timeout:
         text = read_in(project, answer_rel)
         if text is not None:
-            if text and len(text) == last_size:
+            if text:
                 log(f"{qid}: answered after {time.time() - t0:.0f}s")
                 if not a.inbox_only and a.model:
                     _warn_if_mode_switched(br, a.model)
                 print(text)
                 return 0
-            last_size = len(text)
         elif a.inbox_only and time.time() - last_check > 15:
             last_check = time.time()
             with locked(project):
@@ -1793,7 +1832,7 @@ def _main(argv: list[str] | None = None) -> int:
                         st["session"]["chat"] = url
                         save(project, st)
                     log(f"chat: {url}")
-        time.sleep(1.5)
+        time.sleep(0.25)
     log(f"{qid}: no answer within {a.timeout}s; it may still arrive at {answer}")
     return 1
 

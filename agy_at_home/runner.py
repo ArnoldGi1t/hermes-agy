@@ -310,7 +310,7 @@ async def tail_activity(session: Session, start: int, stop: asyncio.Event, sink:
         if stop.is_set():
             return
         try:
-            await asyncio.wait_for(stop.wait(), 0.7)
+            await asyncio.wait_for(stop.wait(), 0.25)
         except asyncio.TimeoutError:
             pass
 
@@ -412,14 +412,13 @@ async def _run(
     answer = (await proc.stdout.read()).decode(errors="replace")
     await err_task
     code = await proc.wait()
-    await asyncio.sleep(1.0)  # let the last tool-call lines land
+    await asyncio.sleep(0.15)  # let any last buffered tool-call lines land
     stop.set()
     await tailer
     session.proc = None
-    if window == "0" or session.cancelled:
-        await asyncio.to_thread(close_tab, session)
 
     if session.cancelled:
+        await asyncio.to_thread(close_tab, session)
         return "cancelled"
     if code == 0:
         session.started = True
@@ -429,4 +428,6 @@ async def _run(
     else:
         hint = EXIT_HINTS.get(code, "error")
         await sink.failed(code, hint, err_tail, answer)
+    if window == "0":
+        await asyncio.to_thread(close_tab, session)
     return "end_turn"
